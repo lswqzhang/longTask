@@ -1,0 +1,73 @@
+version: "1.0.0"
+id: ppt-to-html
+name: PPT转HTML
+entry: ppt
+nodes:
+  - id: ppt
+    name: 加载PPT
+    type: pptLoadNode
+    timeout: 60000
+
+  - id: extract_image
+    name: 提取图片
+    type: extractImageNode
+    timeout: 60000
+    retry:
+      maxAttempts: 3
+      intervalMs: 1000
+      backoff: FIXED
+
+  - id: extract_ppt_original
+    name: 提取ppt中原图片
+    type: extractImageNode
+    timeout: 60000
+
+  - id: delete_image
+    name: 删除图片
+    type: deleteImageNode
+
+  - id: image_info
+    name: 图片信息
+    type: imageInfoNode
+
+  - id: aspose_restore
+    name: Aspose还原
+    type: asposeRestoreNode
+    timeout: 300000
+    retry:
+      maxAttempts: 3
+      intervalMs: 5000
+      backoff: EXPONENTIAL
+
+  - id: insert_image
+    name: 插入图片
+    type: insertImageNode
+
+  - id: extract_aspose_raster
+    name: 抽取aspose栅格化图片
+    type: extractFinalNode
+    timeout: 120000
+
+  - id: upload_image
+    name: 图片上传
+    type: imageUploadNode
+    retry:
+      maxAttempts: 5
+      intervalMs: 2000
+      backoff: EXPONENTIAL
+
+  - id: html
+    name: 生成HTML
+    type: htmlGenerateNode
+
+edges:
+  - { from: ppt,                   to: extract_image }
+  - { from: extract_image,         to: extract_ppt_original }
+  - { from: extract_image,         to: delete_image }
+  - { from: extract_ppt_original,  to: image_info }
+  - { from: delete_image,          to: aspose_restore }
+  - { from: image_info,            to: insert_image }
+  - { from: aspose_restore,        to: insert_image }
+  - { from: insert_image,          to: extract_aspose_raster }
+  - { from: extract_aspose_raster, to: upload_image }
+  - { from: upload_image,          to: html }
