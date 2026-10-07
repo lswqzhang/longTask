@@ -1,15 +1,115 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<Configuration status="WARN">
+<!--
+  放置位置：src/main/resources/log4j2.xml
+  若要用 <SpringProfile> 按 profile 区分，文件名必须改成 log4j2-spring.xml
+  status="WARN"：Log4j2 自身内部日志级别，排查配置错误时可临时改 DEBUG
+-->
+<Configuration status="WARN" monitorInterval="60">
+
+    <!-- 1. 全局变量 -->
+    <Properties>
+        <Property name="APP_NAME">longtask-demo</Property>
+        <Property name="LOG_HOME">./logs</Property>
+        <Property name="MAX_HISTORY">30</Property>
+        <Property name="MAX_FILE_SIZE">100MB</Property>
+
+        <Property name="CONSOLE_PATTERN">%d{yyyy-MM-dd HH:mm:ss.SSS} %highlight{%-5level} [%t] %style{%logger{36}}{cyan} - %msg%n%throwable</Property>
+        <Property name="FILE_PATTERN">%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%t] [%X{traceId}] %logger{36} - %msg%n%throwable</Property>
+    </Properties>
+
+    <!-- 2. Appenders -->
     <Appenders>
+
+        <!-- 2.1 控制台 -->
         <Console name="Console" target="SYSTEM_OUT">
-            <PatternLayout pattern="%d{HH:mm:ss.SSS} %-5p [%X{instanceId:-}] [%X{nodeId:-}] %marker %msg %kvp%n"/>
+            <PatternLayout pattern="${CONSOLE_PATTERN}" charset="UTF-8"/>
+            <ThresholdFilter level="INFO" onMatch="ACCEPT" onMismatch="DENY"/>
         </Console>
+
+        <!-- 2.2 全量日志：按天 + 按大小滚动，历史文件 gz 压缩 -->
+        <RollingFile name="FileAll" fileName="${LOG_HOME}/${APP_NAME}.log" filePattern="${LOG_HOME}/history/${APP_NAME}-%d{yyyy-MM-dd}-%i.log.gz">
+            <PatternLayout pattern="${FILE_PATTERN}" charset="UTF-8"/>
+            <Policies>
+                <TimeBasedTriggeringPolicy interval="1" modulate="true"/>
+                <SizeBasedTriggeringPolicy size="${MAX_FILE_SIZE}"/>
+            </Policies>
+            <DefaultRolloverStrategy max="20">
+                <Delete basePath="${LOG_HOME}/history" maxDepth="1">
+                    <IfFileName glob="${APP_NAME}-*.log.gz"/>
+                    <IfLastModified age="${MAX_HISTORY}d"/>
+                </Delete>
+            </DefaultRolloverStrategy>
+        </RollingFile>
+
+        <!-- 2.3 错误日志独立文件，便于告警 -->
+        <RollingFile name="FileError" fileName="${LOG_HOME}/${APP_NAME}-error.log" filePattern="${LOG_HOME}/history/${APP_NAME}-error-%d{yyyy-MM-dd}-%i.log.gz">
+            <PatternLayout pattern="${FILE_PATTERN}" charset="UTF-8"/>
+            <Filters>
+                <ThresholdFilter level="WARN" onMatch="DENY" onMismatch="NEUTRAL"/>
+                <ThresholdFilter level="ERROR" onMatch="ACCEPT" onMismatch="DENY"/>
+            </Filters>
+            <Policies>
+                <TimeBasedTriggeringPolicy interval="1" modulate="true"/>
+                <SizeBasedTriggeringPolicy size="${MAX_FILE_SIZE}"/>
+            </Policies>
+            <DefaultRolloverStrategy max="20">
+                <Delete basePath="${LOG_HOME}/history" maxDepth="1">
+                    <IfFileName glob="${APP_NAME}-error-*.log.gz"/>
+                    <IfLastModified age="${MAX_HISTORY}d"/>
+                </Delete>
+            </DefaultRolloverStrategy>
+        </RollingFile>
+
+        <!-- 2.4 异步包装，降低日志对业务线程的阻塞 -->
+        <Async name="AsyncFileAll" bufferSize="1024" blocking="false" includeLocation="false">
+            <AppenderRef ref="FileAll"/>
+        </Async>
+        <Async name="AsyncFileError" bufferSize="512" blocking="true" includeLocation="false">
+            <AppenderRef ref="FileError"/>
+        </Async>
     </Appenders>
+
+    <!-- 3. Loggers -->
     <Loggers>
-        <Logger name="com.lswq.longtask" level="DEBUG"/>
-        <Logger name="com.lswq.longtask.demo" level="DEBUG"/>
+
+        <!-- 3.1 压制框架噪音 -->
+        <Logger name="org.springframework" level="WARN" additivity="false">
+            <AppenderRef ref="Console"/>
+            <AppenderRef ref="AsyncFileAll"/>
+            <AppenderRef ref="AsyncFileError"/>
+        </Logger>
+        <Logger name="org.apache.http" level="WARN" additivity="false">
+            <AppenderRef ref="Console"/>
+            <AppenderRef ref="AsyncFileAll"/>
+        </Logger>
+        <Logger name="io.undertow" level="WARN" additivity="false">
+            <AppenderRef ref="Console"/>
+            <AppenderRef ref="AsyncFileAll"/>
+        </Logger>
+        <Logger name="com.zaxxer.hikari" level="INFO" additivity="false">
+            <AppenderRef ref="Console"/>
+            <AppenderRef ref="AsyncFileAll"/>
+        </Logger>
+
+        <!-- 3.2 打印 MyBatis SQL，包名换成你自己的 Mapper 包 -->
+        <Logger name="com.example.demo.mapper" level="DEBUG" additivity="false">
+            <AppenderRef ref="Console"/>
+            <AppenderRef ref="AsyncFileAll"/>
+            <AppenderRef ref="AsyncFileError"/>
+        </Logger>
+
+        <!-- 3.3 业务包 -->
+        <Logger name="com.lswq.longtask" level="INFO" additivity="false">
+            <AppenderRef ref="Console"/>
+            <AppenderRef ref="AsyncFileAll"/>
+            <AppenderRef ref="AsyncFileError"/>
+        </Logger>
+
+        <!-- 3.4 根 Logger 兜底 -->
         <Root level="INFO">
             <AppenderRef ref="Console"/>
+            <AppenderRef ref="AsyncFileAll"/>
+            <AppenderRef ref="AsyncFileError"/>
         </Root>
     </Loggers>
 </Configuration>
