@@ -7,6 +7,51 @@ import java.util.concurrent.Future;
 
 /**
  * 流程执行入口(API). 用户通过 Spring Bean 取得.
+ *
+ * <h2>集群契约 (cluster contract)</h2>
+ *
+ * 框架定位为长任务执行 JAR, 不内置服务化组件 (无 leader / 无心跳 / 无派发).
+ * 业务侧需提供以下基础设施以支持集群部署:
+ * <ul>
+ *   <li><b>StateStore 实现</b> — 共享存储 (JDBC / Redis / Etcd…),
+ *       覆盖 {@link com.lswq.longtask.api.spi.StateStore#save(TaskInstance, long)}
+ *       以提供乐观锁.</li>
+ *   <li><b>任务派发器</b> — 消息队列 / DB poll / RPC, 决定哪个 JVM 持有某个 instance.</li>
+ *   <li><b>失败检测 / 重派发</b> — 检测到 instance 卡死时, 直接改 StateStore 中
+ *       RUNNING → PENDING, 然后由派发器重新投递到另一 JVM.</li>
+ * </ul>
+ *
+ * <h3>单 JVM 拥有原则</h3>
+ *
+ * 一个 {@link TaskInstance} 从开始到结束由同一 JVM 负责; 不同 JVM 之间不会协调
+ * 同一个实例. 业务侧必须保证同一时间只有一个 JVM 调用本接口.
+ *
+ * <h3>{@link #submit(String, String, State)} 的可重入性</h3>
+ *
+ * {@code submit} 是幂等可重入入口: 同一 instance 多次提交效果为
+ * "检查版本后从最新持久化状态续跑". 集群下:
+ * <ol>
+ *   <li>JVM-A 收到 instance-X, 加载 (version=N), 开始执行, 中途崩溃.</li>
+ *   <li>业务侧检测到卡死, 在 StateStore 上将 RUNNING 节点重置为 PENDING.</li>
+ *   <li>业务侧把 instance-X 派发到 JVM-B.</li>
+ *   <li>JVM-B 调 {@code submit(...)} → 加载 (version=M > N) → 续跑.</li>
+ * </ol>
+ *
+ * <h3>{@link #retry}/{@link #resume}/{@link #cancel} 是 owner-only</h3>
+ *
+ * 这三个方法假定调用 JVM 是该 instance 的当前拥有者, 内部 mutate → 写
+ * 共享 StateStore 后立即进入本地调度. 跨 JVM 调用应直接通过 StateStore
+ * 修改 {@code overall} 或节点状态, 不通过本接口.
+ *
+ * <h3>乐观锁策略</h3>
+ *
+ * 框架不内置 {@link com.lswq.longtask.api.exception.OptimisticLockException}
+ * 的自动重试. 调用方 (通常是消息层 / 派发器) 应捕获后决定:
+ * <ul>
+ *   <li>重新派发到另一 JVM (适用 message redelivery / 双写场景);</li>
+ *   <li>在业务侧重试 {@code submit(...)} (适用同 JVM 串行调用);</li>
+ *   <li>放弃并记录失败 (适用版本冲突表明长期 stale).</li>
+ * </ul>
  */
 public interface LongTaskEngine {
 

@@ -13,6 +13,17 @@ longtask:
     interval-ms: 1000
     backoff: FIXED
 
+# demo 演示场景开关 (通过 --longtask.demo.*=false 或环境变量关闭单个子演示).
+longtask.demo:
+  enabled: true              # 总开关: 关掉则 DemoRunner / DemoOperatorsRunner 都不跑.
+  ops:
+    enabled: true            # DemoOperatorsRunner 总开关.
+    submit-async: true       # submitAsync: 异步提交 + Future.get 阻塞拿结果.
+    status: true             # status: 不触发执行, 只读取持久化状态.
+    retry: true              # retry: 单节点重跑 (engine.retry).
+    cancel: true             # cancel: 整体置 FAILED + __cancel__ 标记.
+    resume: true             # resume: 模拟崩溃后从持久化续跑 (engine.resume).
+
 logging:
   level:
     com.lswq.longtask: DEBUG

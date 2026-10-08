@@ -112,7 +112,10 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
             NodeStatus s = instance.statusOf(n);
             if (s == NodeStatus.RUNNING) instance.setNodeStatus(n, NodeStatus.PENDING);
         }
-        store.save(instance);
+        // owner-only: 单 JVM 调用, 用版本号 save 强制保护; 集群下请走业务侧 StateStore.
+        // expectedVersion = loadedVersion (load 时的磁盘版本).
+        store.save(instance, instance.loadedVersion());
+        instance.setLoadedVersion(instance.version());
         return resume(instanceId);
     }
 
@@ -128,7 +131,9 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
                 new IllegalArgumentException("Instance not found: " + instanceId));
         instance.setOverall(NodeStatus.FAILED);
         instance.setError("__cancel__", "cancelled by user");
-        store.save(instance);
+        // owner-only: 同 retry; 跨 JVM 取消应直接通过 StateStore 修改 overall.
+        store.save(instance, instance.loadedVersion());
+        instance.setLoadedVersion(instance.version());
         return instance;
     }
 }

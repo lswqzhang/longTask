@@ -20,6 +20,13 @@ import java.util.HexFormat;
  * - 抛出 RetryableException(或子类)时按 RetryPolicy 退避重试
  * - 其他异常直接终态 FAILED, 不重试
  * - 框架内部打 SLF4J 日志: node.start / node.success / node.retry / node.failed
+ *
+ * <h2>集群 / per-JVM owner-only</h2>
+ *
+ * 本类为 per-JVM 实例, 通过 SLF4J MDC (instanceId / graphId / graphVersion /
+ * nodeId / attempt) 维护节点级日志上下文, MDC 是 thread-local, 不会跨线程传播.
+ * 同一 JVM 内多线程 worker 可并发调用; 跨 JVM 之间不通过本类协调, 业务侧应通过
+ * 共享 {@link com.lswq.longtask.api.spi.StateStore} 与派发器保证单 JVM 拥有.
  */
 public final class RetryExecutor {
 

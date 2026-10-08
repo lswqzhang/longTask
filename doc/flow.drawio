@@ -25,7 +25,7 @@
         <mxCell id="8tARuWE8pv9G7eRDu_8J-3" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="提取ppt中原图片" vertex="1">
           <mxGeometry height="60" width="120" x="400" y="300" as="geometry" />
         </mxCell>
-        <mxCell id="8tARuWE8pv9G7eRDu_8J-8" edge="1" parent="1" source="8tARuWE8pv9G7eRDu_8J-5" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;" target="8tARuWE8pv9G7eRDu_8J-7" value="">
+        <mxCell id="8tARuWE8pv9G7eRDu_8J-8" edge="1" parent="1" source="8tARuWE8pv9G7eRDu_8J-21" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;" target="8tARuWE8pv9G7eRDu_8J-7" value="">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
         <mxCell id="8tARuWE8pv9G7eRDu_8J-5" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="删除图片" vertex="1">
@@ -35,34 +35,39 @@
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
         <mxCell id="8tARuWE8pv9G7eRDu_8J-7" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="aspose还原" vertex="1">
-          <mxGeometry height="60" width="120" x="600" y="550" as="geometry" />
+          <mxGeometry height="60" width="120" x="800" y="550" as="geometry" />
         </mxCell>
         <mxCell id="8tARuWE8pv9G7eRDu_8J-13" edge="1" parent="1" source="8tARuWE8pv9G7eRDu_8J-9" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="8tARuWE8pv9G7eRDu_8J-11">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
         <mxCell id="8tARuWE8pv9G7eRDu_8J-9" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="imageinfo" vertex="1">
-          <mxGeometry height="60" width="120" x="600" y="300" as="geometry" />
+          <mxGeometry height="60" width="120" x="780" y="300" as="geometry" />
         </mxCell>
         <mxCell id="8tARuWE8pv9G7eRDu_8J-15" edge="1" parent="1" source="8tARuWE8pv9G7eRDu_8J-11" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;" target="8tARuWE8pv9G7eRDu_8J-14" value="">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
         <mxCell id="8tARuWE8pv9G7eRDu_8J-11" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="插入图片" vertex="1">
-          <mxGeometry height="60" width="120" x="800" y="550" as="geometry" />
+          <mxGeometry height="60" width="120" x="1000" y="550" as="geometry" />
         </mxCell>
-        <mxCell id="8tARuWE8pv9G7eRDu_8J-18" edge="1" parent="1" source="8tARuWE8pv9G7eRDu_8J-14" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;" target="8tARuWE8pv9G7eRDu_8J-17" value="">
-          <mxGeometry relative="1" as="geometry" />
+        <mxCell id="8tARuWE8pv9G7eRDu_8J-18" edge="1" parent="1" source="8tARuWE8pv9G7eRDu_8J-14" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="8tARuWE8pv9G7eRDu_8J-19" value="">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1440" y="580" as="targetPoint" />
+          </mxGeometry>
         </mxCell>
         <mxCell id="8tARuWE8pv9G7eRDu_8J-14" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="抽取aspose栅格化图片" vertex="1">
-          <mxGeometry height="60" width="140" x="1030" y="550" as="geometry" />
-        </mxCell>
-        <mxCell id="8tARuWE8pv9G7eRDu_8J-20" edge="1" parent="1" source="8tARuWE8pv9G7eRDu_8J-17" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;" target="8tARuWE8pv9G7eRDu_8J-19" value="">
-          <mxGeometry relative="1" as="geometry" />
-        </mxCell>
-        <mxCell id="8tARuWE8pv9G7eRDu_8J-17" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="图片上传" vertex="1">
-          <mxGeometry height="60" width="120" x="1240" y="550" as="geometry" />
+          <mxGeometry height="60" width="140" x="1230" y="550" as="geometry" />
         </mxCell>
         <mxCell id="8tARuWE8pv9G7eRDu_8J-19" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="html" vertex="1">
-          <mxGeometry height="60" width="120" x="1440" y="550" as="geometry" />
+          <mxGeometry height="60" width="120" x="1500" y="550" as="geometry" />
+        </mxCell>
+        <mxCell id="8tARuWE8pv9G7eRDu_8J-22" edge="1" parent="1" source="8tARuWE8pv9G7eRDu_8J-5" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;" target="8tARuWE8pv9G7eRDu_8J-21" value="">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="520" y="580" as="sourcePoint" />
+            <mxPoint x="800" y="580" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="8tARuWE8pv9G7eRDu_8J-21" parent="1" style="rounded=0;whiteSpace=wrap;html=1;" value="组合图形拆分" vertex="1">
+          <mxGeometry height="60" width="120" x="600" y="550" as="geometry" />
         </mxCell>
       </root>
     </mxGraphModel>

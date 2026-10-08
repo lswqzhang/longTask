@@ -1,5 +1,6 @@
 package com.lswq.longtask.api.spi;
 
+import com.lswq.longtask.api.exception.OptimisticLockException;
 import com.lswq.longtask.api.model.NodeStatus;
 import com.lswq.longtask.api.model.TaskInstance;
 
@@ -9,11 +10,37 @@ import java.util.Optional;
 /**
  * 流程运行状态持久化 SPI.
  * 实现可以是文件/数据库/KV 存储等, 通过 {@code META-INF/services} 自注册或 Spring Bean 注入.
+ *
+ * <h2>集群语义</h2>
+ *
+ * 框架假定一个 {@link TaskInstance} 由单个 JVM 全权执行, 跨 JVM 通过共享
+ * {@code StateStore} 协调. 为支持乐观锁, 实现方应覆盖
+ * {@link #save(TaskInstance, long)} 并使用
+ * {@code UPDATE ... WHERE instance_id = ? AND version = ?} 形式的条件更新;
+ * 行受影响为 0 时抛 {@link OptimisticLockException}.
+ *
+ * <p>默认实现 {@link #save(TaskInstance, long)} 转发到 {@link #save(TaskInstance)},
+ * 不提供乐观锁保护 — 仅适用于单进程测试场景.</p>
  */
 public interface StateStore {
 
-    /** 持久化实例(upsert). */
+    /**
+     * 无条件持久化实例. 框架保留此方法以兼容旧实现; 新实现请同时覆盖
+     * {@link #save(TaskInstance, long)}.
+     */
     void save(TaskInstance instance);
+
+    /**
+     * 带版本校验的持久化. 默认实现转发到 {@link #save(TaskInstance)} (无乐观锁);
+     * 集群场景下的实现应使用条件更新, 冲突时抛 {@link OptimisticLockException}.
+     *
+     * @param instance        要保存的实例
+     * @param expectedVersion 期望的乐观锁版本, 应等于 {@code instance.version()}
+     * @throws OptimisticLockException 当持久化侧版本与 {@code expectedVersion} 不一致
+     */
+    default void save(TaskInstance instance, long expectedVersion) {
+        save(instance);
+    }
 
     /** 按 id 加载, 不存在返回 Optional.empty(). */
     Optional<TaskInstance> load(String instanceId);

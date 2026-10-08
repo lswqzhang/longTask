@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.lswq.longtask.api.exception.OptimisticLockException;
 import com.lswq.longtask.api.model.NodeStatus;
 import com.lswq.longtask.api.model.SemVer;
 import com.lswq.longtask.api.model.State;
@@ -28,6 +29,11 @@ import java.util.stream.Stream;
  * JSON 文件实现的 StateStore, 每个 TaskInstance 一个 .json 文件.
  * 文件路径: rootDir/instanceId.json
  * 写入采用临时文件 + 原子 rename, 避免半写状态.
+ *
+ * <p>支持乐观锁: 覆盖 {@link #save(TaskInstance, long)} 读取已落盘文件的
+ * {@code version} 字段, 与 {@code expectedVersion} 不一致时抛
+ * {@link OptimisticLockException}. 旧版本未带 {@code version} 字段的文件
+ * 反序列化时默认 {@code version=0L} (与新建实例一致).</p>
  */
 public class JsonFileStateStore implements StateStore {
 
@@ -55,6 +61,33 @@ public class JsonFileStateStore implements StateStore {
 
     @Override
     public synchronized void save(TaskInstance instance) {
+        saveInternal(instance);
+    }
+
+    @Override
+    public synchronized void save(TaskInstance instance, long expectedVersion) {
+        Path target = rootDir.resolve(safeName(instance.instanceId()) + ".json");
+        if (Files.exists(target)) {
+            long currentVersion;
+            try {
+                Snapshot existing = mapper.readValue(target.toFile(), Snapshot.class);
+                currentVersion = existing == null ? -1L : existing.version;
+            } catch (IOException e) {
+                throw new RuntimeException("Failed to read existing snapshot for version check: " + target, e);
+            }
+            if (currentVersion != expectedVersion) {
+                throw new OptimisticLockException(instance.instanceId(), expectedVersion, currentVersion);
+            }
+        } else {
+            // 文件不存在: 仅 expectedVersion=0 (新建实例) 合法; 其它情况视作冲突.
+            if (expectedVersion != 0L) {
+                throw new OptimisticLockException(instance.instanceId(), expectedVersion, -1L);
+            }
+        }
+        saveInternal(instance);
+    }
+
+    private void saveInternal(TaskInstance instance) {
         Path target = rootDir.resolve(safeName(instance.instanceId()) + ".json");
         Path tmp = rootDir.resolve(safeName(instance.instanceId()) + ".json.tmp");
         try {
@@ -131,6 +164,8 @@ public class JsonFileStateStore implements StateStore {
         public String overall;
         public Instant createdAt;
         public Instant updatedAt;
+        /** 乐观锁版本号. 旧版文件无此字段时 Jackson 反序列化为 0L, 与新建实例对齐. */
+        public long version;
 
         public static Snapshot of(TaskInstance ti) {
             Snapshot s = new Snapshot();
@@ -149,6 +184,7 @@ public class JsonFileStateStore implements StateStore {
             s.overall = ti.overall() == null ? null : ti.overall().name();
             s.createdAt = ti.createdAt();
             s.updatedAt = ti.updatedAt();
+            s.version = ti.version();
             return s;
         }
 
@@ -165,6 +201,9 @@ public class JsonFileStateStore implements StateStore {
             if (overall != null) ti.setOverall(NodeStatus.valueOf(overall));
             ti.setCreatedAt(createdAt);
             ti.setUpdatedAt(updatedAt);
+            // 恢复持久化版本号, 并把 loadedVersion 与 version 对齐 (反序列化瞬间的基线).
+            ti.setVersion(version);
+            ti.setLoadedVersion(version);
             return ti;
         }
     }

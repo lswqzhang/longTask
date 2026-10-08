@@ -26,6 +26,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * - 线程池并发执行; 节点结束立刻 persist
  * - 任一节点 FAILED 时整图 FAILED(后续未跑节点置 SKIPPED)
  * - resume 时跳过 SUCCESS 节点, 续跑 PENDING / FAILED 节点
+ *
+ * <h2>集群 / per-JVM 约束</h2>
+ *
+ * 本类是 per-JVM 调度器, 假定调用方对传入的 {@link TaskInstance} 持有独占所有权.
+ * 跨 JVM 之间不通过本类协调; 业务侧应通过共享 {@link StateStore} (带乐观锁) 与
+ * 消息队列 / 任务派发层确保每个实例在同一时间仅由一个 JVM 持有. 框架在
+ * {@link #persist(TaskInstance)} 处调用 {@link StateStore#save(TaskInstance, long)},
+ * 若持久化层检测到版本冲突将抛 {@link com.lswq.longtask.api.exception.OptimisticLockException},
+ * 本类不捕获, 直接向上传播.
  */
 public final class DagScheduler {
 
@@ -160,6 +169,11 @@ public final class DagScheduler {
     }
 
     private synchronized void persist(TaskInstance instance) {
-        store.save(instance);
+        // 集群下使用带版本号的 save, 由 StateStore 实现负责 WHERE-version 校验.
+        // 冲突时抛 OptimisticLockException, 本方法不捕获, 向上传播至 submit().
+        // expectedVersion = loadedVersion (加载瞬间的磁盘版本), 而不是当前 in-memory version.
+        store.save(instance, instance.loadedVersion());
+        // 持久化成功后, 推进 loadedVersion, 下次 save 以新基线校验.
+        instance.setLoadedVersion(instance.version());
     }
 }

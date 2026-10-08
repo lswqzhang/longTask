@@ -23,6 +23,19 @@ public final class TaskInstance {
     private Instant createdAt;
     private Instant updatedAt;
     private NodeStatus overall = NodeStatus.PENDING;
+    /**
+     * 乐观锁版本号. 每次 {@link #touch()} 自增, 用于
+     * {@link com.lswq.longtask.api.spi.StateStore#save(TaskInstance, long)} 的
+     * WHERE-version 校验. 集群下由业务侧持久化实现持有, 框架不自维护.
+     */
+    private long version = 0L;
+    /**
+     * 加载时的版本号. 等于 {@code toInstance()} 反序列化瞬间持久化的
+     * {@link #version}, 加载后随 {@link #touch()} 自增而保持不变, 作为下一次
+     * {@code save(instance, expectedVersion)} 的 expectedVersion. 新建实例为 0.
+     * 每次 {@code persist()} 成功后由框架写回 {@code version()}.
+     */
+    private long loadedVersion = 0L;
 
     public TaskInstance() {}
 
@@ -86,7 +99,31 @@ public final class TaskInstance {
     public NodeStatus overall() { return overall; }
     public void setOverall(NodeStatus s) { this.overall = s; touch(); }
 
-    public void touch() { this.updatedAt = Instant.now(); }
+    public long version() { return version; }
+
+    /**
+     * 设置版本号. 仅供 {@link com.lswq.longtask.api.spi.StateStore} 反序列化或
+     * 持久化层在加载已落盘数据时调用. 正常执行路径上版本号由 {@link #touch()} 自增.
+     */
+    public void setVersion(long v) { this.version = v; }
+
+    /** 加载时持久化的版本号. 详见 {@link #loadedVersion} 字段说明. */
+    public long loadedVersion() { return loadedVersion; }
+
+    /**
+     * 设置 loadedVersion. 仅供反序列化或框架在每次 {@code persist} 成功后调用.
+     * 不触发 {@link #touch()}.
+     */
+    public void setLoadedVersion(long v) { this.loadedVersion = v; }
+
+    /**
+     * 标记实例被修改: 同时刷新 {@link #updatedAt} 与自增 {@link #version}.
+     * 所有修改状态的 setter 都会调用本方法.
+     */
+    public void touch() {
+        this.updatedAt = Instant.now();
+        this.version++;
+    }
 
     public Map<String, Object> summary() {
         Map<String, Object> m = new LinkedHashMap<>();
@@ -94,6 +131,7 @@ public final class TaskInstance {
         m.put("graphId", graphId);
         m.put("graphVersion", String.valueOf(graphVersion));
         m.put("overall", overall);
+        m.put("version", version);
         Map<String, String> sm = new LinkedHashMap<>();
         nodeStatusMap.forEach((k, v) -> sm.put(k, v.name()));
         m.put("nodeStatus", sm);

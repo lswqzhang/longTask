@@ -36,8 +36,9 @@ public class SimpleNodeRegistry implements NodeRegistry {
     }
 
     public void register(NodeExecutor exec) {
-        // Bean 名默认 = 类名首字母小写
-        String name = exec.getClass().getSimpleName();
+        // Bean 名 = 类名首字母小写 (与 Spring @Component 默认规则一致; YAML 中 type=xxx 也按此约定).
+        String simple = exec.getClass().getSimpleName();
+        String name = Character.toLowerCase(simple.charAt(0)) + simple.substring(1);
         map.put(name, exec);
     }
 
