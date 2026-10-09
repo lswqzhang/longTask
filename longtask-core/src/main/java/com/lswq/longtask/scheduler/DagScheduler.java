@@ -1,6 +1,7 @@
 package com.lswq.longtask.scheduler;
 
 import com.lswq.longtask.api.exception.IncompatibleGraphVersionException;
+import com.lswq.longtask.api.model.GraphEdge;
 import com.lswq.longtask.api.model.GraphNode;
 import com.lswq.longtask.api.model.NodeStatus;
 import com.lswq.longtask.api.model.State;
@@ -15,6 +16,9 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -61,6 +65,18 @@ public final class DagScheduler {
      * 执行整张图(阻塞). 整图 SUCCESS 或 FAILED 时返回最终 TaskInstance.
      */
     public TaskInstance run(TaskInstance instance, StateGraph graph) throws Exception {
+        CancellationRegistry.register(instance.instanceId(), () -> {
+            TaskInstance current = store.load(instance.instanceId()).orElse(null);
+            return current != null && "cancelled by user".equals(current.errorOf("__cancel__"));
+        });
+        try {
+            return runManaged(instance, graph);
+        } finally {
+            CancellationRegistry.clear(instance.instanceId());
+        }
+    }
+
+    private TaskInstance runManaged(TaskInstance instance, StateGraph graph) throws Exception {
         log.info("graph.start instanceId={} graphId={} graphVersion={} nodes={} parallelism={}",
                 instance.instanceId(), graph.id(), graph.version(), graph.nodes().size(), parallelism);
 
@@ -69,7 +85,8 @@ public final class DagScheduler {
 
         AtomicBoolean failed = new AtomicBoolean(false);
         ConcurrentLinkedQueue<GraphNode> ready = new ConcurrentLinkedQueue<>();
-        pushReady(instance, graph, ready);
+        Set<String> scheduled = ConcurrentHashMap.newKeySet();
+        pushReady(instance, graph, ready, scheduled);
 
         while (true) {
             List<GraphNode> batch = new ArrayList<>();
@@ -87,9 +104,10 @@ public final class DagScheduler {
                 }
                 executor.submit(() -> {
                     try {
-                        retryExecutor.runNode(instance, graph, instance.state(), node.id());
+                        retryExecutor.runNode(instance, graph, instance.state(), node.id(), () -> persist(instance));
                         if (!failed.get()) {
-                            pushReady(instance, graph, ready);
+                            markInactiveBranches(instance, graph);
+                            pushReady(instance, graph, ready, scheduled);
                         }
                     } catch (Exception e) {
                         failed.set(true);
@@ -101,6 +119,8 @@ public final class DagScheduler {
             }
             latch.await();
         }
+        log.info("graph.runComplete instanceId={} statuses={} decision={}", instance.instanceId(),
+                nodeStatusSummary(instance), asStringValue(instance.state().get("publicationDecision")));
 
         NodeStatus overall;
         if (failed.get()) {
@@ -134,20 +154,103 @@ public final class DagScheduler {
         }
     }
 
-    private void pushReady(TaskInstance instance, StateGraph graph, ConcurrentLinkedQueue<GraphNode> queue) {
+    public void checkDefinition(TaskInstance existing, StateGraph currentGraph, String currentYamlHash) {
+        checkVersion(existing, currentGraph);
+        if (existing.yamlHash() != null && !existing.yamlHash().equals(currentYamlHash)) {
+            throw new IllegalStateException("Graph YAML hash mismatch for instance " + existing.instanceId()
+                    + ": stored=" + existing.yamlHash() + ", current=" + currentYamlHash);
+        }
+    }
+
+    /** 将上次进程遗留的 RUNNING 节点安全恢复为 PENDING. */
+    public void recoverInterrupted(TaskInstance instance) {
+        boolean changed = false;
+        for (Map.Entry<String, NodeStatus> entry : instance.nodeStatusMap().entrySet()) {
+            if (entry.getValue() == NodeStatus.RUNNING) {
+                instance.setNodeStatus(entry.getKey(), NodeStatus.PENDING);
+                changed = true;
+            }
+        }
+        if (changed) {
+            instance.setOverall(NodeStatus.PENDING);
+            persist(instance);
+        }
+    }
+
+    private void pushReady(TaskInstance instance, StateGraph graph, ConcurrentLinkedQueue<GraphNode> queue,
+                           Set<String> scheduled) {
+        Map<String, Object> snapshot = instance.state().snapshot();
         for (GraphNode node : graph.nodes().values()) {
             NodeStatus st = instance.statusOf(node.id());
             if (st == NodeStatus.SUCCESS || st == NodeStatus.RUNNING || st == NodeStatus.SKIPPED || st == NodeStatus.FAILED) {
                 continue;
             }
-            boolean depsOk = true;
-            for (String up : graph.upstreamOf(node.id())) {
-                if (instance.statusOf(up) != NodeStatus.SUCCESS) {
-                    depsOk = false;
+            List<String> upstreams = graph.upstreamOf(node.id());
+            boolean hasActiveUpstream = false;
+            boolean ready = true;
+            for (String up : upstreams) {
+                GraphEdge edge = graph.edge(up, node.id());
+                if (!edge.isActive(snapshot)) continue;
+                // 当存在另一条 *活跃* 上游边 V -> N, 且 V 在图中能到达 U 时, U 是可选的
+                // "替代路径" 场景: 例如 finalizeSlide 同时存在 compareVisualQuality->finalizeSlide
+                // (条件 PASS) 与 degrade->finalizeSlide (无条件), 当 compareVisualQuality 已
+                // SUCCESS 而 degrade 仍是 PENDING 时, 我们仍允许 finalizeSlide 触发.
+                boolean alternative = isAlternativeUpstream(graph, node.id(), up, snapshot);
+                hasActiveUpstream = true;
+                if (!alternative && instance.statusOf(up) != NodeStatus.SUCCESS) {
+                    ready = false;
                     break;
                 }
             }
-            if (depsOk) queue.offer(node);
+            if ((upstreams.isEmpty() || hasActiveUpstream) && ready && scheduled.add(node.id())) {
+                queue.offer(node);
+            }
+        }
+    }
+
+    /**
+     * 当 {@code upstream} 与节点 {@code nodeId} 的边在当前快照下激活, 且存在另一个上游
+     * {@code other} 同样有指向 {@code nodeId} 的活跃边, 并且图中存在从 {@code other} 到
+     * {@code upstream} 的可达路径时, 返回 true (代表 upstream 是替代路径, 不阻塞下游).
+     */
+    private boolean isAlternativeUpstream(StateGraph graph, String nodeId, String upstream,
+                                         Map<String, Object> snapshot) {
+        List<String> upstreams = graph.upstreamOf(nodeId);
+        for (String other : upstreams) {
+            if (other.equals(upstream)) continue;
+            GraphEdge otherEdge = graph.edge(other, nodeId);
+            if (!otherEdge.isActive(snapshot)) continue;
+            if (graph.isReachable(other, upstream)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void markInactiveBranches(TaskInstance instance, StateGraph graph) {
+        Map<String, Object> snapshot = instance.state().snapshot();
+        for (GraphNode node : graph.nodes().values()) {
+            if (instance.statusOf(node.id()) != NodeStatus.PENDING) continue;
+            // 仅当所有上游边都在 *终态* (SUCCESS/FAILED/SKIPPED) 且不活跃时才把本节点
+            // 标为 SKIPPED. 上游仍是 PENDING/RUNNING 的边应等到其落定后再判断, 避免在
+            // 条件路由场景下过早 SKIPPED (例如 publicationDecision 还没写入时).
+            boolean allTerminal = true;
+            boolean anyInactive = false;
+            for (String up : graph.upstreamOf(node.id())) {
+                NodeStatus ups = instance.statusOf(up);
+                if (ups != NodeStatus.SUCCESS && ups != NodeStatus.FAILED && ups != NodeStatus.SKIPPED) {
+                    allTerminal = false;
+                    break;
+                }
+                GraphEdge edge = graph.edge(up, node.id());
+                if (!edge.isActive(snapshot)) {
+                    anyInactive = true;
+                }
+            }
+            if (allTerminal && anyInactive) {
+                instance.setNodeStatus(node.id(), NodeStatus.SKIPPED);
+                persist(instance);
+            }
         }
     }
 
@@ -168,12 +271,59 @@ public final class DagScheduler {
         }
     }
 
-    private synchronized void persist(TaskInstance instance) {
-        // 集群下使用带版本号的 save, 由 StateStore 实现负责 WHERE-version 校验.
-        // 冲突时抛 OptimisticLockException, 本方法不捕获, 向上传播至 submit().
-        // expectedVersion = loadedVersion (加载瞬间的磁盘版本), 而不是当前 in-memory version.
-        store.save(instance, instance.loadedVersion());
-        // 持久化成功后, 推进 loadedVersion, 下次 save 以新基线校验.
-        instance.setLoadedVersion(instance.version());
+    private void persist(TaskInstance instance) {
+        instance.mutateAndCheckpoint(() -> { }, () -> persistCheckpoint(instance));
+    }
+
+    /**
+     * 单次检查点写入. 若遇乐观锁冲突 (跨进程取消或并发节点导致的版本不一致),
+     * 重新加载检查取消标记: 已取消则抛 {@link com.lswq.longtask.api.exception.TaskCancelledException}
+     * 让 {@link RetryExecutor} 不再做后续 checkpoint 与重试; 否则向上传播, 由调用方决策.
+     */
+    private void persistCheckpoint(TaskInstance instance) {
+        try {
+            // 集群下使用带版本号的 save, 由 StateStore 实现负责 WHERE-version 校验.
+            // expectedVersion 是最近一次成功落盘的版本；检查点之间其他节点造成的版本增量
+            // 会随同一个实例快照一起落盘，并由本次成功保存统一推进基线。
+            store.save(instance, instance.loadedVersion());
+            instance.setLoadedVersion(instance.version());
+        } catch (com.lswq.longtask.api.exception.OptimisticLockException e) {
+            if (isCancelMarker(instance.instanceId())) {
+                throw new com.lswq.longtask.api.exception.TaskCancelledException(instance.instanceId(), "*");
+            }
+            throw e;
+        }
+    }
+
+    /** 通过共享 StateStore 检测取消标记, 兼容跨 JVM 取消场景. */
+    private boolean isCancelMarker(String instanceId) {
+        try {
+            com.lswq.longtask.api.model.TaskInstance latest =
+                    store.load(instanceId).orElse(null);
+            return latest != null
+                    && "cancelled by user".equals(latest.errorOf("__cancel__"));
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private static String nodeStatusSummary(TaskInstance instance) {
+        StringBuilder sb = new StringBuilder("{");
+        boolean first = true;
+        for (java.util.Map.Entry<String, NodeStatus> entry : instance.nodeStatusMap().entrySet()) {
+            if (!first) sb.append(',');
+            sb.append(entry.getKey()).append('=').append(entry.getValue());
+            first = false;
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    /**
+     * 把任意 State 值规范化为字符串. 显式走 {@code String.valueOf(Object)} 重载,
+     * 避免编译器挑中 {@code char[]} 重载后插入 checkcast [C 而崩溃.
+     */
+    private static String asStringValue(Object value) {
+        return value == null ? null : String.valueOf((Object) value);
     }
 }

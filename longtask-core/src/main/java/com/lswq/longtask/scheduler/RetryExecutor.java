@@ -1,6 +1,7 @@
 package com.lswq.longtask.scheduler;
 
 import com.lswq.longtask.api.exception.RetryableException;
+import com.lswq.longtask.api.exception.TaskCancelledException;
 import com.lswq.longtask.api.model.GraphNode;
 import com.lswq.longtask.api.model.NodeResult;
 import com.lswq.longtask.api.model.NodeStatus;
@@ -43,13 +44,24 @@ public final class RetryExecutor {
      * 成功: 节点 SUCCESS + 返回 NodeResult; 失败: 抛异常, 节点已被置为 FAILED.
      */
     public NodeResult runNode(TaskInstance instance, StateGraph graph, State sharedState, String nodeId) throws Exception {
+        return runNode(instance, graph, sharedState, nodeId, () -> { });
+    }
+
+    public NodeResult runNode(TaskInstance instance, StateGraph graph, State sharedState,
+                             String nodeId, Runnable checkpoint) throws Exception {
         GraphNode node = graph.node(nodeId);
         RetryPolicy policy = node.retry();
         int maxAttempts = policy.maxAttempts();
 
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-            instance.setNodeStatus(nodeId, NodeStatus.RUNNING);
-            instance.setAttempts(nodeId, attempt);
+            if (CancellationRegistry.isCancelled(instance.instanceId())) {
+                throw new TaskCancelledException(instance.instanceId(), nodeId);
+            }
+            final int currentAttempt = attempt;
+            instance.mutateAndCheckpoint(() -> {
+                instance.setNodeStatus(nodeId, NodeStatus.RUNNING);
+                instance.setAttempts(nodeId, currentAttempt);
+            }, checkpoint);
             NodeContext ctx = NodeContext.of(
                     instance.instanceId(),
                     instance.graphId(),
@@ -66,18 +78,23 @@ public final class RetryExecutor {
                 NodeExecutor exec = registry.get(node.type());
                 NodeResult result = exec.execute(sharedState, ctx);
                 long ms = (System.nanoTime() - t0) / 1_000_000L;
-                if (result.stateUpdates() != null) {
-                    sharedState.putAll(result.stateUpdates());
-                }
-                instance.setError(nodeId, null);
-                instance.setNodeStatus(nodeId, NodeStatus.SUCCESS);
+                instance.mutateAndCheckpoint(() -> {
+                    if (result.stateUpdates() != null) {
+                        sharedState.putAll(result.stateUpdates());
+                    }
+                    instance.setError(nodeId, null);
+                    instance.setNodeStatus(nodeId, NodeStatus.SUCCESS);
+                }, checkpoint);
                 log.info("node.success nodeId={} attempt={} durationMs={}", nodeId, attempt, ms);
                 clearMdc();
                 return result;
+            } catch (TaskCancelledException e) {
+                clearMdc();
+                throw e;
             } catch (RetryableException e) {
                 long ms = (System.nanoTime() - t0) / 1_000_000L;
                 if (attempt >= maxAttempts) {
-                    markFailed(instance, nodeId, attempt, e, ms);
+                    markFailed(instance, nodeId, attempt, e, ms, checkpoint);
                     clearMdc();
                     throw e;
                 }
@@ -87,7 +104,7 @@ public final class RetryExecutor {
                 if (backoff > 0) Thread.sleep(backoff);
             } catch (Exception e) {
                 long ms = (System.nanoTime() - t0) / 1_000_000L;
-                markFailed(instance, nodeId, attempt, e, ms);
+                markFailed(instance, nodeId, attempt, e, ms, checkpoint);
                 clearMdc();
                 throw e;
             }
@@ -96,10 +113,21 @@ public final class RetryExecutor {
         throw new IllegalStateException("unreachable: retry loop exited without result");
     }
 
-    private void markFailed(TaskInstance instance, String nodeId, int attempt, Throwable e, long durationMs) {
+    private void markFailed(TaskInstance instance, String nodeId, int attempt, Throwable e, long durationMs, Runnable checkpoint) {
         String stackHash = shortHash(e);
-        instance.setError(nodeId, e.getClass().getSimpleName() + ": " + e.getMessage());
-        instance.setNodeStatus(nodeId, NodeStatus.FAILED);
+        try {
+            instance.mutateAndCheckpoint(() -> {
+                instance.setError(nodeId, e.getClass().getSimpleName() + ": " + e.getMessage());
+                instance.setNodeStatus(nodeId, NodeStatus.FAILED);
+            }, checkpoint);
+        } catch (com.lswq.longtask.api.exception.TaskCancelledException cancelled) {
+            // 在 save() 检测到取消标记时, 不再覆盖节点失败状态, 直接传播取消.
+            throw cancelled;
+        } catch (RuntimeException persistError) {
+            // checkpoint 失败但非取消场景: 记录错误, 保留节点 RUNNING/PENDING 状态,
+            // 让上层 DagScheduler 决定后续动作.
+            log.warn("node.failed.persist_error nodeId={} cause={}", nodeId, persistError.getMessage());
+        }
         log.error("node.failed nodeId={} attempts={} durationMs={} stackHash={} cause={}",
                 nodeId, attempt, durationMs, stackHash, e.getMessage(), e);
     }

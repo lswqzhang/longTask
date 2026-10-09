@@ -1,9 +1,16 @@
 package com.lswq.longtask.api.model;
 
+import java.util.Map;
+
 /**
  * 有向边: from -> to.
+ *
+ * @param from 起始节点
+ * @param to 目标节点
+ * @param whenStateKey 可选状态键；非空时仅当共享状态中的值等于 {@code whenStateEquals} 才激活
+ * @param whenStateEquals 条件状态值；{@code whenStateKey} 为空时忽略
  */
-public record GraphEdge(String from, String to) {
+public record GraphEdge(String from, String to, String whenStateKey, String whenStateEquals) {
     public GraphEdge {
         if (from == null || from.isBlank()) {
             throw new IllegalArgumentException("edge.from is required");
@@ -11,5 +18,16 @@ public record GraphEdge(String from, String to) {
         if (to == null || to.isBlank()) {
             throw new IllegalArgumentException("edge.to is required");
         }
+        if ((whenStateKey == null) != (whenStateEquals == null)) {
+            throw new IllegalArgumentException("edge condition requires both whenStateKey and whenStateEquals");
+        }
+    }
+
+    public GraphEdge(String from, String to) {
+        this(from, to, null, null);
+    }
+
+    public boolean isActive(Map<String, Object> state) {
+        return whenStateKey == null || whenStateEquals.equals(String.valueOf(state.get(whenStateKey)));
     }
 }

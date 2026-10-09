@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.lswq.longtask.api.exception.CorruptedStateStoreException;
 import com.lswq.longtask.api.exception.OptimisticLockException;
 import com.lswq.longtask.api.model.NodeStatus;
 import com.lswq.longtask.api.model.SemVer;
@@ -89,16 +90,28 @@ public class JsonFileStateStore implements StateStore {
 
     private void saveInternal(TaskInstance instance) {
         Path target = rootDir.resolve(safeName(instance.instanceId()) + ".json");
-        Path tmp = rootDir.resolve(safeName(instance.instanceId()) + ".json.tmp");
+        Path tmp;
+        try {
+            tmp = Files.createTempFile(rootDir, safeName(instance.instanceId()) + ".", ".json.tmp");
+        } catch (IOException e) {
+            throw new RuntimeException("Failed to create checkpoint temp file for " + target, e);
+        }
         try {
             mapper.writeValue(tmp.toFile(), Snapshot.of(instance));
             try {
-                Files.move(tmp, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-            } catch (Exception atomicFail) {
+                Files.move(tmp, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException atomicFail) {
                 Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (IOException e) {
             throw new RuntimeException("Failed to save " + target, e);
+        } finally {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException cleanupError) {
+                log.warn("Failed to clean checkpoint temp file {}: {}", tmp, cleanupError.getMessage());
+            }
         }
     }
 
@@ -110,8 +123,7 @@ public class JsonFileStateStore implements StateStore {
             Snapshot s = mapper.readValue(target.toFile(), Snapshot.class);
             return Optional.of(s.toInstance());
         } catch (IOException e) {
-            log.warn("load failed instanceId={} msg={}", instanceId, e.getMessage());
-            return Optional.empty();
+            throw new CorruptedStateStoreException("Failed to load checkpoint " + target, e);
         }
     }
 

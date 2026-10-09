@@ -28,7 +28,8 @@ public record NodeContext(
         int attempt,
         Duration timeout,
         Logger logger,
-        Map<String, Object> attrs
+        Map<String, Object> attrs,
+        CancellationProbe cancellationProbe
 ) {
     public NodeContext {
         attrs = attrs == null ? Collections.emptyMap() : Collections.unmodifiableMap(attrs);
@@ -37,6 +38,16 @@ public record NodeContext(
     public static NodeContext of(String instanceId, String graphId, SemVer graphVersion,
                                  String nodeId, int attempt, Duration timeout) {
         Logger log = LoggerFactory.getLogger("longtask.node." + nodeId);
-        return new NodeContext(instanceId, graphId, graphVersion, nodeId, attempt, timeout, log, Collections.emptyMap());
+        return new NodeContext(instanceId, graphId, graphVersion, nodeId, attempt, timeout, log, Collections.emptyMap(),
+                () -> CancellationRegistry.isCancelled(instanceId));
+    }
+
+    public boolean cancellationRequested() {
+        return cancellationProbe != null && cancellationProbe.isCancelled();
+    }
+
+    @FunctionalInterface
+    public interface CancellationProbe {
+        boolean isCancelled();
     }
 }

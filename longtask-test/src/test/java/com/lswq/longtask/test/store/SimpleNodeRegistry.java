@@ -42,6 +42,10 @@ public class SimpleNodeRegistry implements NodeRegistry {
         map.put(name, exec);
     }
 
+    public void register(String name, NodeExecutor exec) {
+        map.put(name, exec);
+    }
+
     @Override
     public NodeExecutor get(String type) {
         NodeExecutor exec = map.get(type);

@@ -42,6 +42,9 @@ public class ImageUploadNode implements NodeExecutor {
             Integer failTimes = state.get("failUploadTimes");
             int attempted = ctx.attempt();
             if (failTimes != null && attempted <= failTimes) {
+                if (attempted >= 5) {
+                    throw new IllegalStateException("simulated upload failure attempt=" + attempted);
+                }
                 throw new RetryableException("simulated upload failure attempt=" + attempted);
             }
             sleep(150);

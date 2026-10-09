@@ -5,14 +5,14 @@
     <modelVersion>4.0.0</modelVersion>
 
     <parent>
-        <groupId>com.lswq</groupId>
-        <artifactId>longTask</artifactId>
-        <version>1.0-SNAPSHOT</version>
+        <groupId>com.lswq.longtask</groupId>
+        <artifactId>longtask-parent</artifactId>
+        <version>1.0.0</version>
     </parent>
 
     <groupId>com.lswq.longtask.demo</groupId>
     <artifactId>longtask-test</artifactId>
-    <version>${longtask.version}</version>
+    <version>1.0.0</version>
     <packaging>jar</packaging>
 
     <name>longtask-test</name>
@@ -22,6 +22,7 @@
         <dependency>
             <groupId>com.lswq.longtask.demo</groupId>
             <artifactId>longtask-demo</artifactId>
+            <version>1.0.0</version>
         </dependency>
         <dependency>
             <groupId>com.lswq.longtask</groupId>

@@ -2,9 +2,9 @@ package com.lswq.longtask.api.model;
 
 import java.time.Instant;
 import java.util.Collections;
-import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 一次流程执行的运行态.
@@ -16,10 +16,10 @@ public final class TaskInstance {
     private SemVer graphVersion;
     private String yamlHash;
     private String yamlPath;
-    private Map<String, NodeStatus> nodeStatusMap = new LinkedHashMap<>();
+    private Map<String, NodeStatus> nodeStatusMap = new ConcurrentHashMap<>();
     private State state = new State();
-    private Map<String, Integer> nodeAttempts = new LinkedHashMap<>();
-    private Map<String, String> nodeErrors = new LinkedHashMap<>();
+    private Map<String, Integer> nodeAttempts = new ConcurrentHashMap<>();
+    private Map<String, String> nodeErrors = new ConcurrentHashMap<>();
     private Instant createdAt;
     private Instant updatedAt;
     private NodeStatus overall = NodeStatus.PENDING;
@@ -70,7 +70,7 @@ public final class TaskInstance {
         return nodeStatusMap.getOrDefault(nodeId, NodeStatus.PENDING);
     }
 
-    public void setNodeStatus(String nodeId, NodeStatus status) {
+    public synchronized void setNodeStatus(String nodeId, NodeStatus status) {
         nodeStatusMap.put(nodeId, status);
         touch();
     }
@@ -80,11 +80,11 @@ public final class TaskInstance {
 
     public Map<String, Integer> nodeAttempts() { return nodeAttempts; }
     public int attemptsOf(String nodeId) { return nodeAttempts.getOrDefault(nodeId, 0); }
-    public void setAttempts(String nodeId, int n) { nodeAttempts.put(nodeId, n); touch(); }
+    public synchronized void setAttempts(String nodeId, int n) { nodeAttempts.put(nodeId, n); touch(); }
 
     public Map<String, String> nodeErrors() { return nodeErrors; }
     public String errorOf(String nodeId) { return nodeErrors.get(nodeId); }
-    public void setError(String nodeId, String msg) {
+    public synchronized void setError(String nodeId, String msg) {
         if (msg == null) nodeErrors.remove(nodeId);
         else nodeErrors.put(nodeId, msg);
         touch();
@@ -111,6 +111,14 @@ public final class TaskInstance {
     public long loadedVersion() { return loadedVersion; }
 
     /**
+     * 在实例锁内完成一次状态修改和紧随其后的检查点写入，避免并发节点交错产生不一致快照.
+     */
+    public synchronized void mutateAndCheckpoint(Runnable mutation, Runnable checkpoint) {
+        mutation.run();
+        checkpoint.run();
+    }
+
+    /**
      * 设置 loadedVersion. 仅供反序列化或框架在每次 {@code persist} 成功后调用.
      * 不触发 {@link #touch()}.
      */
@@ -120,7 +128,7 @@ public final class TaskInstance {
      * 标记实例被修改: 同时刷新 {@link #updatedAt} 与自增 {@link #version}.
      * 所有修改状态的 setter 都会调用本方法.
      */
-    public void touch() {
+    public synchronized void touch() {
         this.updatedAt = Instant.now();
         this.version++;
     }

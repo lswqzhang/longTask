@@ -100,7 +100,20 @@ public final class YamlGraphParser {
                 if (!nodeMap.containsKey(to)) {
                     throw new GraphValidationException("edge.to not found: " + to);
                 }
-                edges.add(new GraphEdge(from, to));
+                String whenKey = textOrNull(e, "when");
+                String whenEquals = null;
+                JsonNode condition = e.path("condition");
+                if (condition.isObject()) {
+                    whenKey = textOrNull(condition, "stateKey");
+                    whenEquals = textOrNull(condition, "equals");
+                    if (whenKey == null || whenEquals == null) {
+                        throw new GraphValidationException("edge.condition requires stateKey/equals at index " + i);
+                    }
+                }
+                if (whenKey != null && whenEquals == null) {
+                    throw new GraphValidationException("edge.when requires equals at index " + i);
+                }
+                edges.add(new GraphEdge(from, to, whenKey, whenEquals));
             }
         }
         validateDag(nodeMap.keySet(), edges);
