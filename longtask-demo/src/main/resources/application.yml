@@ -4,10 +4,8 @@ longtask:
     json:
       path: ./data/longtask
   executor:
-    core-pool-size: 8
     max-pool-size: 16
-    queue-capacity: 64
-  default-timeout-ms: 60000
+  default-timeout: 60000
   default-retry:
     max-attempts: 1
     interval-ms: 1000

@@ -39,10 +39,19 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
 
     public DefaultLongTaskEngine(StateStore store, NodeRegistry registry, VersionResolver versionResolver,
                                  ExecutorService asyncExecutor, int parallelism) {
+        this(store, registry, versionResolver, asyncExecutor, parallelism, new YamlGraphParser());
+    }
+
+    /**
+     * @param parser 已注入图级默认值(timeout / retry fallback)的解析器, 通常由
+     *               {@code LongTaskAutoConfiguration} 依据 {@code longtask.*} 配置构造.
+     */
+    public DefaultLongTaskEngine(StateStore store, NodeRegistry registry, VersionResolver versionResolver,
+                                 ExecutorService asyncExecutor, int parallelism, YamlGraphParser parser) {
         this.store = store;
         this.registry = registry;
         this.versionResolver = versionResolver;
-        this.parser = new YamlGraphParser();
+        this.parser = parser;
         this.asyncExecutor = asyncExecutor;
         this.scheduler = new DagScheduler(store, registry, versionResolver, asyncExecutor, parallelism);
     }

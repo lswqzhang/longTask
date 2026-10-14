@@ -37,15 +37,9 @@ public class LongTaskProperties {
     }
 
     public static class Executor {
-        private int corePoolSize = 8;
         private int maxPoolSize = 16;
-        private int queueCapacity = 64;
-        public int getCorePoolSize() { return corePoolSize; }
-        public void setCorePoolSize(int v) { this.corePoolSize = v; }
         public int getMaxPoolSize() { return maxPoolSize; }
         public void setMaxPoolSize(int v) { this.maxPoolSize = v; }
-        public int getQueueCapacity() { return queueCapacity; }
-        public void setQueueCapacity(int v) { this.queueCapacity = v; }
     }
 
     public static class Retry {

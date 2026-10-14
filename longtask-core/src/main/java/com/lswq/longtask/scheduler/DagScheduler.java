@@ -119,8 +119,8 @@ public final class DagScheduler {
             }
             latch.await();
         }
-        log.info("graph.runComplete instanceId={} statuses={} decision={}", instance.instanceId(),
-                nodeStatusSummary(instance), asStringValue(instance.state().get("publicationDecision")));
+        log.info("graph.runComplete instanceId={} statuses={}", instance.instanceId(),
+                nodeStatusSummary(instance));
 
         NodeStatus overall;
         if (failed.get()) {
@@ -317,13 +317,5 @@ public final class DagScheduler {
         }
         sb.append('}');
         return sb.toString();
-    }
-
-    /**
-     * 把任意 State 值规范化为字符串. 显式走 {@code String.valueOf(Object)} 重载,
-     * 避免编译器挑中 {@code char[]} 重载后插入 checkcast [C 而崩溃.
-     */
-    private static String asStringValue(Object value) {
-        return value == null ? null : String.valueOf((Object) value);
     }
 }

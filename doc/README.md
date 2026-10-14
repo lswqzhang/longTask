@@ -9,6 +9,6 @@
 
 ## 关联产物
 
-- 交互式设计画布：`canvases/longtask-design.canvas.tsx`
 - 源码根目录：`longtask-core` / `longtask-store-json` / `longtask-spring-boot-starter` / `longtask-demo` / `longtask-test`
 - Maven 顶层 POM：`pom.xml`
+- 代码图谱：`.codegraph/codegraph.db`（本地索引，不入库），可用于查询调用/依赖边

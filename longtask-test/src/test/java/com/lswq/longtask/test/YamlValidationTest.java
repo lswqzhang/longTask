@@ -6,7 +6,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** YAML 校验: 有环 / 缺入口 / id 重复 / 非法版本号. */
+/** YAML 校验: 缺 version / id 重复 / 边指向未知节点 / 有环 / entry 缺失 / name 超长 / 非法 retry.backoff. */
 class YamlValidationTest {
 
     private final YamlGraphParser parser = new YamlGraphParser();
@@ -101,5 +101,24 @@ class YamlValidationTest {
         assertThatThrownBy(() -> parser.parse(yaml))
                 .isInstanceOf(GraphValidationException.class)
                 .hasMessageContaining("name");
+    }
+
+    @Test
+    void illegal_retry_backoff() {
+        String yaml = """
+            version: "1.0.0"
+            id: foo
+            entry: a
+            nodes:
+              - id: a
+                type: x
+                retry:
+                  maxAttempts: 3
+                  intervalMs: 1000
+                  backoff: LINEAR
+            """;
+        assertThatThrownBy(() -> parser.parse(yaml))
+                .isInstanceOf(GraphValidationException.class)
+                .hasMessageContaining("retry.backoff");
     }
 }

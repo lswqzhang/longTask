@@ -59,17 +59,16 @@ longtask:
     json:
       path: /var/lib/myapp/longtask
   executor:
-    core-pool-size: 8
-    max-pool-size: 16
-    queue-capacity: 64
-  default-timeout-ms: 60000
-  default-retry:
+    max-pool-size: 16        # 唯一生效的线程池参数（线程数 = 调度 parallelism）
+  default-timeout: 60000     # 未声明 timeout 的节点的缺省超时（毫秒；也可写 60s / 5m）
+  default-retry:             # 未声明 retry 的节点的缺省重试策略
     max-attempts: 1
     interval-ms: 1000
     backoff: FIXED
 ```
 
-启动后，框架会自动装配：`StateStore` / `NodeRegistry` / `LongTaskEngine` / `ThreadPoolExecutor` 四个 Bean。
+启动后，框架会自动装配六个 Bean：`StateStore` / `VersionResolver` / `NodeRegistry` / `YamlGraphParser` / `ThreadPoolExecutor` / `LongTaskEngine`（均 `@ConditionalOnMissingBean`，可逐个覆盖）。
+其中 `YamlGraphParser` 承载上面两项缺省值 —— 覆盖它即可换掉全局 `default-timeout` / `default-retry`。
 
 ### 1.3 第一个节点
 
@@ -116,11 +115,22 @@ public class HelloController {
     @PostMapping("/hello")
     public String run(@RequestParam String instanceId, @RequestParam String name) {
         State init = new State().put("name", name);
-        TaskInstance ti = engine.submit("classpath:flow.yaml", instanceId, init);
+        TaskInstance ti = engine.submit(flowPath, instanceId, init);
         return ti.overall().name();    // SUCCESS / FAILED
+    }
+
+    /** 引擎按**文件系统绝对路径**读取 YAML，不解析 Spring 的 `classpath:` 前缀。 */
+    private String flowPath() throws IOException {
+        return new ClassPathResource("flow.yaml").getFile().toPath().toString();
     }
 }
 ```
+
+> `LongTaskEngine` 的 `yamlPath` 参数会被 `YamlHash.yamlText` 交给 `Files.readString(Path.of(...))`，
+> 因此**必须是一个真实存在的路径**；`classpath:flow.yaml` 这类 Spring 资源名会直接抛 `RuntimeException`。
+> 上面用 `ClassPathResource(...).getFile()` 转换（demo 就是这么做的），
+> 但注意它在 `flow.yaml` 被打进 jar 内、未解压时会失败 —— 生产建议把流程 YAML 落在容器文件系统上并传绝对路径。
+> 另外 `resume()` 依赖持久化的 `yamlPath` 字段重新加载同一份文件，该路径必须在重启后仍然有效。
 
 到这里，你已经能跑通一个最小闭环：HTTP 入口 → 框架调度节点 → 节点读 / 写 state → 返回整体状态。
 
@@ -137,7 +147,7 @@ public class HelloController {
 | **NodeStatus** | `PENDING / RUNNING / SUCCESS / FAILED / SKIPPED`，每个节点一个。 |
 | **RetryPolicy** | 节点级重试策略；只有 `RetryableException` 才会触发重试。 |
 | **StateStore** | 持久化 SPI；默认 JSON 文件实现，可替换为 Redis / JDBC / Etcd 等。 |
-| **LongTaskEngine** | 框架入口；提供 submit / resume / retry / status / cancel 五种操作。 |
+| **LongTaskEngine** | 框架入口；提供 submit / submitAsync / resume / retry / status / cancel 六种操作。 |
 
 ### 2.1 节点生命周期
 
@@ -180,8 +190,8 @@ nodes:                      # 必填, 至少 1 个
   - id: start               # 必填, 节点 id, 在图内唯一
     name: 开始              # 选填
     type: myStartNode       # 必填, 对应 Spring bean 名(@Component("myStartNode"))
-    timeout: 30000          # 选填, 默认 longtask.default-timeout-ms
-    retry:                  # 选填, 默认 { maxAttempts: 1 }
+    timeout: 30000          # 选填, 缺省取 longtask.default-timeout（默认 5min；仅作声明，不强制执行）
+    retry:                  # 选填, 缺省取 longtask.default-retry.*（默认 maxAttempts=1, 不重试）
       maxAttempts: 3
       intervalMs: 1000
       backoff: EXPONENTIAL  # FIXED | EXPONENTIAL
@@ -203,7 +213,8 @@ edges:
   - { from: branch_b, to: join }    # join 等待两个分支都 SUCCESS
 ```
 
-合并点（join）的节点只有在所有上游 SUCCESS 后才 RUNNING。
+合并点（join）的节点只有在所有**激活的**上游 SUCCESS 后才 RUNNING（无条件边恒为激活）。
+若某上游因条件不满足被 `SKIPPED`，它不会永久卡住 join —— 规则见 §3.5。
 
 ### 3.3 重试策略
 
@@ -223,13 +234,42 @@ throw new RetryableException("下游服务暂不可用, 稍后重试");
 
 `flow.yaml` 解析时会校验：
 
-- 无环（DAG）
-- `id` 唯一
-- `entry` 必须存在
-- 所有 `from` / `to` 引用的节点必须存在
+- 无环（DAG，Kahn 算法，报出成环节点）
+- `id` 唯一、`version` / `id` / `entry` 必填
+- `entry` 及所有 `from` / `to` 引用的节点必须存在
 - `version` 必须符合 `SemVer`（`MAJOR.MINOR.PATCH`）
+- 节点 `type` 必填；`name` 长度 ≤ 64 且不含 `\r\n\t` 控制字符
+- `timeout` 必须是**正整数毫秒**（不接受 `30s` 这类字符串）
+- `retry.backoff` 只能是 `FIXED` / `EXPONENTIAL`
 
 任一不满足抛 `GraphValidationException`，不会创建 instance。
+
+条件边还会校验 `whenStateKey` 与 `whenStateEquals` 必须成对出现（缺一即 `IllegalArgumentException`）。
+
+### 3.5 条件路由（可选边）
+
+边可以带条件，只有条件成立时该边才"激活"，未激活分支上的节点会被置 `SKIPPED`，且**不影响整图 SUCCESS**：
+
+```yaml
+nodes:
+  - { id: check,    type: qualityCheckNode }     # 负责把 publicationDecision 写进 State
+  - { id: publish,  type: publishNode }
+  - { id: fallback, type: fallbackNode }
+
+edges:
+  - from: check
+    to: publish
+    condition: { stateKey: publicationDecision, equals: PASS }
+  - from: check
+    to: fallback
+    condition: { stateKey: publicationDecision, equals: FAIL }
+```
+
+- 判定规则：`String.valueOf(state.get(stateKey)).equals(equals)` —— 注意是**字符串比较**，`true` / `TRUE` / 数字都按 `String.valueOf` 后的文本比对。
+- 也支持简写 `when: <stateKey>` 配合同边的 `equals`；`condition:` 对象形式要求 `stateKey` 与 `equals` 都给出。
+- 上游节点必须**先把决策键写进 State**（用 `NodeResult.of(Map)` 或直接 `state.put`），否则边判定时该键为 `null`，所有条件边都不激活，节点会被整体剪枝。
+- 汇聚点注意：若某节点同时被"条件边"和"无条件边"指向，且无条件边的起点在图中**可达**条件边的起点，则条件边不会阻塞它（框架的"替代上游"规则）。反过来，如果两条边互不可达，汇聚节点会等到所有上游落终态且至少一条边激活才执行，否则被 `SKIPPED`。
+- demo 的 `flow.yaml` 全是无条件边，因此这条路径只由 `RuntimeHardeningTest` 覆盖。
 
 ---
 
@@ -253,23 +293,32 @@ record NodeContext(
     SemVer graphVersion,    // 流程定义版本
     String nodeId,          // 当前节点 id
     int attempt,            // 当前是第几次尝试 (1-based)
-    Duration timeout,       // 节点级超时
-    Logger logger,          // SLF4J, 已绑定 MDC (instanceId / graphId / nodeId / attempt)
-    Map<String, Object> attrs // 预留扩展
-) { ... }
+    Duration timeout,       // 节点声明的超时（框架不强制执行，见 §6.4）
+    Logger logger,          // SLF4J，logger 名 longtask.node.<nodeId>
+    Map<String, Object> attrs,          // 预留扩展（不可变）
+    CancellationProbe cancellationProbe // 取消探针
+) {
+    boolean cancellationRequested();    // 推荐用这个便捷方法自查取消
+}
 ```
+
+框架在每次尝试前后维护 SLF4J MDC（`instanceId / graphId / graphVersion / nodeId / attempt`），
+`ctx.logger` 与业务节点自己的 logger 都能带上这些字段；但 **MDC 是 thread-local，不会传播到节点内自行派生的线程**。
 
 ### 4.3 返回值 `NodeResult`
 
 ```java
-record NodeResult(Map<String, Object> stateUpdates, boolean skipDownstream) {
+record NodeResult(Map<String, Object> stateUpdates) {
     static NodeResult empty();           // 无 state 写入, 下游正常推进
     static NodeResult of(Map updates);   // 写入 state, 下游正常推进
     static NodeResult success();         // 同 empty()
 }
 ```
 
-当 `skipDownstream = true` 时，下游所有节点会被标 `SKIPPED`，整图仍 `SUCCESS`。可用于条件分支路由。
+节点成功后，框架把 `stateUpdates` 通过 `putAll` 合并进共享 `State`（节点内直接 `state.put(...)` 效果相同）。
+
+> **没有"跳过下游"的返回值可用** —— 原 `skipDownstream` 字段全仓库无消费方，已删除。
+> 条件分支只能靠**边上的条件**（见 §3.5）实现：节点负责把决策写进 `State`，由后续边按该值决定激活与否。
 
 ### 4.4 抛异常
 
@@ -383,14 +432,14 @@ public interface LongTaskEngine {
 ### 6.1 提交（submit / submitAsync）
 
 ```java
-// 阻塞
-TaskInstance ti = engine.submit("classpath:flow.yaml", "order-2025-001",
+// 阻塞（yamlPath 必须是文件系统真实路径，见 §1.5 的 flowPath()）
+TaskInstance ti = engine.submit("/etc/myapp/flow.yaml", "order-2025-001",
         new State().put("inputPath", "/data/in.pptx"));
 assert ti.overall() == NodeStatus.SUCCESS;
 
 // 异步
-Future<TaskInstance> f = engine.submitAsync("classpath:flow.yaml", "order-2025-002", init);
-TaskInstance ti = f.get(5, TimeUnit.MINUTES);
+Future<TaskInstance> f = engine.submitAsync("/etc/myapp/flow.yaml", "order-2025-002", init);
+TaskInstance ti = f.get(5, TimeUnit.MINUTES);   // 超时由调用方自己控制，框架不管
 ```
 
 **幂等性**：`submit` 是幂等可重入的 —— 同一 `instanceId` 多次提交效果是"读最新持久化状态 + 从 PENDING 节点续跑"。配合集群派发器可安全做 redelivery。
@@ -406,11 +455,14 @@ TaskInstance ti = engine.status("order-2025-001");
 ### 6.3 重跑指定节点（retry）
 
 ```java
-// 把 nodeId 及其下游所有节点重置为 PENDING, 然后 resume.
+// 把目标节点及其**传递下游**全部重置为 PENDING（并清空 error、attempts 归零），然后 resume.
 TaskInstance ti = engine.retry("order-2025-001", "upload_image");
+
+// 第二个参数也可以是节点的 type（bean 名），便于传稳定常量而不依赖 yaml 里的 id：
+engine.retry("order-2025-001", "imageUploadNode");
 ```
 
-适用场景：上游业务侧发现某节点产物有问题，重新触发该节点 + 下游；上游已 SUCCESS 的节点保留状态不被重算。
+查找顺序是先按 `id`、找不到再按 `type`（多个节点同 type 时取第一个）。上游已 SUCCESS 的节点保留状态不被重算。
 
 ### 6.4 取消（cancel）
 
@@ -420,7 +472,14 @@ engine.cancel("order-2025-001");
 // 不强制中断正在跑的节点 —— 节点仍会跑完, 但其结果不再推进下游.
 ```
 
-**注意**：`cancel` 是"软取消"。如果需要硬中断，配合节点的 `timeout`（超时即 FAILED）或在节点内自行检查 `Thread.interrupted()`。
+**注意**：`cancel` 是"软取消"，且**框架不会强制中断任何节点**。可用的让出手段：
+
+- 在节点内轮询 `ctx.cancellationRequested()`（框架暴露的取消探针），长循环里主动抛 `TaskCancelledException` 退出；
+- 或自行检查 `Thread.interrupted()` —— 但框架**不会**调用 `Future.cancel(true)`，也不会中断 worker 线程，所以该标志不会被框架置起；
+- 节点里若自行起线程/线程池，需自己保证退出。
+
+> 节点的 `timeout` 字段**不能**用来做硬中断：它只被解析、校验、放进 `NodeContext` 并打进 `node.start` 日志，
+> 框架没有任何 `Future.get(timeout)` 或超时中断逻辑，超时不会让节点变 FAILED。需要超时请自己在节点内实现。
 
 ### 6.5 续跑（resume）
 
@@ -444,15 +503,15 @@ TaskInstance ti = engine.resume("order-2025-001");
 
 | 属性 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `longtask.store.type` | string | `json` | `json`（默认，使用 `JsonFileStateStore`），或 `custom`（业务方提供 `StateStore` Bean）。 |
+| `longtask.store.type` | string | `json` | **仅支持 `json`**。自定义 store 的正确做法是**自己声明一个 `StateStore` Bean**（自动装配是 `@ConditionalOnMissingBean`，你的 Bean 会直接顶掉默认的），**不是**把该值改成 `custom` —— 若没有自己的 Bean 而填了别的值，启动即抛 `IllegalStateException`。 |
 | `longtask.store.json.path` | string | `./data/longtask` | `JsonFileStateStore` 根目录；不存在会自动创建。 |
-| `longtask.executor.core-pool-size` | int | `8` | worker 线程数（unused，保留兼容）。 |
-| `longtask.executor.max-pool-size` | int | `16` | worker 线程池大小。 |
-| `longtask.executor.queue-capacity` | int | `64` | 任务队列容量（unused，保留兼容）。 |
-| `longtask.default-timeout-ms` | duration | `5min` | 节点级 fallback 超时。 |
-| `longtask.default-retry.max-attempts` | int | `1` | 节点级 fallback 重试次数。 |
-| `longtask.default-retry.interval-ms` | long | `1000` | 退避基准毫秒。 |
-| `longtask.default-retry.backoff` | string | `FIXED` | `FIXED` / `EXPONENTIAL`。 |
+| `longtask.executor.max-pool-size` | int | `16` | **生效**：固定线程池大小，同时作为调度器的 `parallelism`。 |
+| `longtask.default-timeout` | Duration | `5min` | **生效**：YAML 节点**未写 `timeout:`** 时的缺省值，注入 `YamlGraphParser` 后随 `NodeContext.timeout()` 传给节点。裸数字按毫秒解析（`60000` = `60s`）。框架本身不做超时中断。 |
+| `longtask.default-retry.max-attempts` | int | `1` | **生效**：YAML 节点**未写 `retry:`** 时的缺省重试次数（`1` = 不重试）。 |
+| `longtask.default-retry.interval-ms` | long | `1000` | **生效**：同上，缺省退避间隔。 |
+| `longtask.default-retry.backoff` | string | `FIXED` | **生效**：同上，缺省退避类型（`FIXED` / `EXPONENTIAL`，大小写不敏感）。 |
+
+这三项缺省值由 `longTaskYamlGraphParser` Bean 组装；要整体替换，声明自己的 `YamlGraphParser` Bean（非 Spring 环境直接 `new YamlGraphParser(defaultTimeout, defaultRetry)`）。
 
 YAML 内**节点级**配置会覆盖这些默认值：
 
@@ -460,8 +519,8 @@ YAML 内**节点级**配置会覆盖这些默认值：
 nodes:
   - id: foo
     type: myNode
-    timeout: 30000          # 覆盖 default-timeout-ms
-    retry:                  # 覆盖 default-retry
+    timeout: 30000          # 覆盖 longtask.default-timeout（框架不强制执行）
+    retry:                  # 覆盖 longtask.default-retry.*
       maxAttempts: 3
       intervalMs: 1000
       backoff: EXPONENTIAL
@@ -655,10 +714,12 @@ JVM-B 调 engine.submit(...) → 加载 (version=M > N) → 续跑.
 | `RetryableException` | 节点主动抛出 | 框架按 `RetryPolicy` 重试；不必捕获。 |
 | `GraphValidationException` | flow.yaml 校验失败 | 业务侧修复 YAML；提交前可在 CI 阶段校验。 |
 | `IncompatibleGraphVersionException` | resume 时 stored / current 跨 MAJOR | 业务侧发新版 instance 处理；旧 instance 标记废弃。 |
+| `IllegalStateException`（YAML hash mismatch） | **同一 `version` 下 flow.yaml 内容变了**，导致 `submit`(重入) / `resume` / `retry` 的定义一致性校验失败 | 最易踩的坑：改了 YAML 拓扑就必须升 `version`。否则老实例无法续跑。按日志里的 `stored=/current=` 哈希回滚文件或升版本。 |
+| `CorruptedStateStoreException` | `JsonFileStateStore.load` 解析快照 JSON 失败（文件损坏，**不等于**实例不存在） | 修复/清理该 `.json`；不要用 `submit` 直接覆盖，先确认历史状态可否恢复。 |
 | `NodeNotFoundException` | flow.yaml 的 `type` 找不到对应 bean | 检查 `@Component("xxx")` 名与 YAML 一致。 |
 | `OptimisticLockException` | `StateStore.save(instance, v)` 版本冲突 | 重新 `load` 后再 `submit`；或派发到另一 JVM。 |
 | `TaskCancelledException` | 节点检测到 instance 已被 cancel | 节点可提前退出，避免浪费资源。 |
-| `IllegalArgumentException` | `submit` 找不到 instance, `resume` 缺 yamlPath | 检查调用参数。 |
+| `IllegalArgumentException` | `resume`/`retry`/`status`/`cancel` 传入的 `instanceId` 在 store 中不存在；或 `retry` 的 `nodeIdOrType` 在图中无匹配 | 检查调用参数；实例可能已被 `delete`。 |
 
 ### 10.2 框架不自动重试 `OptimisticLockException`
 

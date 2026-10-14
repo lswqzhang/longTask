@@ -8,16 +8,15 @@ import java.util.Map;
  * 节点执行结果.
  *
  * @param stateUpdates  写回到共享 State 的数据
- * @param skipDownstream 设为 true 时下游节点会被标 SKIPPED(用于条件路由)
  */
-public record NodeResult(Map<String, Object> stateUpdates, boolean skipDownstream) {
+public record NodeResult(Map<String, Object> stateUpdates) {
 
     public static NodeResult empty() {
-        return new NodeResult(Collections.emptyMap(), false);
+        return new NodeResult(Collections.emptyMap());
     }
 
     public static NodeResult of(Map<String, Object> updates) {
-        return new NodeResult(Map.copyOf(updates), false);
+        return new NodeResult(Map.copyOf(updates));
     }
 
     public static NodeResult success() {

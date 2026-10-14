@@ -1,11 +1,14 @@
 package com.lswq.longtask.starter;
 
 import com.lswq.longtask.api.LongTaskEngine;
+import com.lswq.longtask.api.model.Backoff;
+import com.lswq.longtask.api.model.RetryPolicy;
 import com.lswq.longtask.api.spi.NodeRegistry;
 import com.lswq.longtask.api.spi.StateStore;
 import com.lswq.longtask.api.spi.VersionResolver;
 import com.lswq.longtask.engine.DefaultLongTaskEngine;
 import com.lswq.longtask.internal.DefaultVersionResolver;
+import com.lswq.longtask.parser.YamlGraphParser;
 import com.lswq.longtask.scheduler.NodeExecutor;
 import com.lswq.longtask.store.json.JsonFileStateStore;
 import org.slf4j.Logger;
@@ -66,13 +69,23 @@ public class LongTaskAutoConfiguration {
     }
 
     @Bean
+    @ConditionalOnMissingBean
+    public YamlGraphParser longTaskYamlGraphParser(LongTaskProperties props) {
+        LongTaskProperties.Retry r = props.getDefaultRetry();
+        RetryPolicy defaultRetry = new RetryPolicy(r.getMaxAttempts(), r.getIntervalMs(),
+                Backoff.valueOf(r.getBackoff().trim().toUpperCase()));
+        return new YamlGraphParser(props.getDefaultTimeout(), defaultRetry);
+    }
+
+    @Bean
     @ConditionalOnMissingBean(LongTaskEngine.class)
     public LongTaskEngine longTaskEngine(StateStore store,
                                          NodeRegistry registry,
                                          VersionResolver versionResolver,
                                          ThreadPoolExecutor longTaskExecutor,
+                                         YamlGraphParser yamlGraphParser,
                                          LongTaskProperties props) {
         return new DefaultLongTaskEngine(store, registry, versionResolver,
-                longTaskExecutor, props.getExecutor().getMaxPoolSize());
+                longTaskExecutor, props.getExecutor().getMaxPoolSize(), yamlGraphParser);
     }
 }

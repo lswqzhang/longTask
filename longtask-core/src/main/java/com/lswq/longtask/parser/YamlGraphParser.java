@@ -30,10 +30,24 @@ import java.util.Set;
  * 4. DAG 无环(Kahn)
  * 5. entry 节点存在
  * 6. 节点 name 长度 <= 64, 不含控制字符
+ *
+ * <p>节点未声明 {@code timeout} / {@code retry} 时套用构造时传入的图级默认值.
  */
 public final class YamlGraphParser {
 
     private static final ObjectMapper YAML = new ObjectMapper(new YAMLFactory());
+
+    private final Duration defaultTimeout;
+    private final RetryPolicy defaultRetry;
+
+    public YamlGraphParser() {
+        this(Duration.ofMinutes(5), RetryPolicy.NONE);
+    }
+
+    public YamlGraphParser(Duration defaultTimeout, RetryPolicy defaultRetry) {
+        this.defaultTimeout = defaultTimeout == null ? Duration.ofMinutes(5) : defaultTimeout;
+        this.defaultRetry = defaultRetry == null ? RetryPolicy.NONE : defaultRetry;
+    }
 
     /** 解析 YAML 字符串. */
     public StateGraph parse(String yaml) {
@@ -144,7 +158,7 @@ public final class YamlGraphParser {
     }
 
     private Duration parseTimeout(JsonNode t) {
-        if (t == null || t.isMissingNode() || t.isNull()) return Duration.ofMinutes(5);
+        if (t == null || t.isMissingNode() || t.isNull()) return defaultTimeout;
         if (!t.canConvertToLong()) throw new GraphValidationException("timeout must be integer milliseconds");
         long ms = t.asLong();
         if (ms <= 0) throw new GraphValidationException("timeout must be > 0");
@@ -152,10 +166,10 @@ public final class YamlGraphParser {
     }
 
     private RetryPolicy parseRetry(JsonNode r) {
-        if (r == null || r.isMissingNode() || r.isNull()) return RetryPolicy.NONE;
+        if (r == null || r.isMissingNode() || r.isNull()) return defaultRetry;
         int max = r.path("maxAttempts").asInt(1);
         long interval = r.path("intervalMs").asLong(0L);
-        String backoffStr = textOrNull(r.path("backoff"), null);
+        String backoffStr = textOrNull(r, "backoff");
         Backoff backoff = Backoff.FIXED;
         if (backoffStr != null) {
             try {
