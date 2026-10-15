@@ -59,7 +59,7 @@ longtask:
     json:
       path: /var/lib/myapp/longtask
   executor:
-    max-pool-size: 16        # 唯一生效的线程池参数（线程数 = 调度 parallelism）
+    max-pool-size: 16        # 唯一生效的线程池参数（节点 worker 线程数 = 调度 parallelism）
   default-timeout: 60000     # 未声明 timeout 的节点的缺省超时（毫秒；也可写 60s / 5m）
   default-retry:             # 未声明 retry 的节点的缺省重试策略
     max-attempts: 1
@@ -267,7 +267,7 @@ edges:
 
 - 判定规则：`String.valueOf(state.get(stateKey)).equals(equals)` —— 注意是**字符串比较**，`true` / `TRUE` / 数字都按 `String.valueOf` 后的文本比对。
 - 也支持简写 `when: <stateKey>` 配合同边的 `equals`；`condition:` 对象形式要求 `stateKey` 与 `equals` 都给出。
-- 上游节点必须**先把决策键写进 State**（用 `NodeResult.of(Map)` 或直接 `state.put`），否则边判定时该键为 `null`，所有条件边都不激活，节点会被整体剪枝。
+- 上游节点必须**先把决策键写进 State**（用 `NodeResult.of(Map)` 或直接 `state.put`），否则边判定时该键为 `null`，所有条件边都不激活，节点会被整体剪枝 —— 此时整图仍可能是 `SUCCESS`（`SKIPPED` 算终态），所以框架在剪枝点打 `graph.branchPruned` WARN，逐条写明「要求 `state[k]='PASS'`，但该键从未被写入」。**上线前务必给这条 WARN 配告警。**
 - 汇聚点注意：若某节点同时被"条件边"和"无条件边"指向，且无条件边的起点在图中**可达**条件边的起点，则条件边不会阻塞它（框架的"替代上游"规则）。反过来，如果两条边互不可达，汇聚节点会等到所有上游落终态且至少一条边激活才执行，否则被 `SKIPPED`。
 - demo 的 `flow.yaml` 全是无条件边，因此这条路径只由 `RuntimeHardeningTest` 覆盖。
 
@@ -442,6 +442,8 @@ Future<TaskInstance> f = engine.submitAsync("/etc/myapp/flow.yaml", "order-2025-
 TaskInstance ti = f.get(5, TimeUnit.MINUTES);   // 超时由调用方自己控制，框架不管
 ```
 
+`submitAsync` 的外层包装跑在引擎自有的守护线程池上，**不占用** `max-pool-size` 的节点线程；并发提交数可以多于池大小。
+
 **幂等性**：`submit` 是幂等可重入的 —— 同一 `instanceId` 多次提交效果是"读最新持久化状态 + 从 PENDING 节点续跑"。配合集群派发器可安全做 redelivery。
 
 ### 6.2 查询（status）
@@ -505,7 +507,7 @@ TaskInstance ti = engine.resume("order-2025-001");
 | --- | --- | --- | --- |
 | `longtask.store.type` | string | `json` | **仅支持 `json`**。自定义 store 的正确做法是**自己声明一个 `StateStore` Bean**（自动装配是 `@ConditionalOnMissingBean`，你的 Bean 会直接顶掉默认的），**不是**把该值改成 `custom` —— 若没有自己的 Bean 而填了别的值，启动即抛 `IllegalStateException`。 |
 | `longtask.store.json.path` | string | `./data/longtask` | `JsonFileStateStore` 根目录；不存在会自动创建。 |
-| `longtask.executor.max-pool-size` | int | `16` | **生效**：固定线程池大小，同时作为调度器的 `parallelism`。 |
+| `longtask.executor.max-pool-size` | int | `16` | **生效**：节点 worker 固定线程池大小，同时作为调度器的 `parallelism`。`submitAsync` 不占这个池（引擎自有 dispatch 池），无需为异步提交预留槽位。 |
 | `longtask.default-timeout` | Duration | `5min` | **生效**：YAML 节点**未写 `timeout:`** 时的缺省值，注入 `YamlGraphParser` 后随 `NodeContext.timeout()` 传给节点。裸数字按毫秒解析（`60000` = `60s`）。框架本身不做超时中断。 |
 | `longtask.default-retry.max-attempts` | int | `1` | **生效**：YAML 节点**未写 `retry:`** 时的缺省重试次数（`1` = 不重试）。 |
 | `longtask.default-retry.interval-ms` | long | `1000` | **生效**：同上，缺省退避间隔。 |
@@ -759,6 +761,10 @@ logback / log4j2 配 `%X{instanceId}` / `%X{nodeId}` 即可在日志中自动带
 | `graph.success` | 整体 SUCCESS | instanceId, graphId |
 | `graph.failed` | 整体 FAILED | instanceId, graphId |
 | `graph.version_drift` | 同 MAJOR 但 MINOR/PATCH 不同 | instanceId, stored, current |
+| `graph.nodeFailure` | worker 内节点抛异常（含取消） | nodeId, cause |
+| `graph.runComplete` | 主循环退出 | instanceId, statuses（全节点状态摘要） |
+| `graph.branchPruned` | 条件边未激活导致节点被剪成 SKIPPED | instanceId, nodeId, unsatisfiedEdges（含期望值/实际值或"从未被写入"） |
+| `graph.submitRejected` | 节点线程池已关闭，无法派发 | instanceId, nodeId, cause |
 | `node.start` | RetryExecutor 每次尝试前 | nodeId, attempt, timeoutMs, maxAttempts |
 | `node.success` | 节点 SUCCESS | nodeId, attempt, durationMs |
 | `node.retry` | RetryableException 且还有重试次数 | nodeId, attempt, nextAttempt, backoffMs, cause |

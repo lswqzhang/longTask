@@ -21,7 +21,10 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 框架默认的 LongTaskEngine 实现.
@@ -35,11 +38,17 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
     private final VersionResolver versionResolver;
     private final YamlGraphParser parser;
     private final DagScheduler scheduler;
-    private final ExecutorService asyncExecutor;
+    /**
+     * {@link #submitAsync} 的外层包装池. 必须与交给 {@link DagScheduler} 的节点 worker 池分离:
+     * 包装任务会阻塞等待整图跑完, 若与节点任务共用固定线程池, 并发提交数达到池大小时
+     * 全部包装任务会占满线程并等待永远排不进来的节点任务, 形成自死锁.
+     * cached 语义(核心线程数 0)保证未被调用时不占用线程; 线程为守护线程.
+     */
+    private final ExecutorService dispatchExecutor;
 
     public DefaultLongTaskEngine(StateStore store, NodeRegistry registry, VersionResolver versionResolver,
-                                 ExecutorService asyncExecutor, int parallelism) {
-        this(store, registry, versionResolver, asyncExecutor, parallelism, new YamlGraphParser());
+                                 ExecutorService nodeExecutor, int parallelism) {
+        this(store, registry, versionResolver, nodeExecutor, parallelism, new YamlGraphParser());
     }
 
     /**
@@ -47,13 +56,23 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
      *               {@code LongTaskAutoConfiguration} 依据 {@code longtask.*} 配置构造.
      */
     public DefaultLongTaskEngine(StateStore store, NodeRegistry registry, VersionResolver versionResolver,
-                                 ExecutorService asyncExecutor, int parallelism, YamlGraphParser parser) {
+                                 ExecutorService nodeExecutor, int parallelism, YamlGraphParser parser) {
         this.store = store;
         this.registry = registry;
         this.versionResolver = versionResolver;
         this.parser = parser;
-        this.asyncExecutor = asyncExecutor;
-        this.scheduler = new DagScheduler(store, registry, versionResolver, asyncExecutor, parallelism);
+        this.dispatchExecutor = newCachedDispatchPool();
+        this.scheduler = new DagScheduler(store, registry, versionResolver, nodeExecutor, parallelism);
+    }
+
+    private static ExecutorService newCachedDispatchPool() {
+        AtomicInteger seq = new AtomicInteger();
+        ThreadFactory factory = runnable -> {
+            Thread t = new Thread(runnable, "longtask-dispatch-" + seq.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        };
+        return Executors.newCachedThreadPool(factory);
     }
 
     @Override
@@ -92,7 +111,7 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
 
     @Override
     public Future<TaskInstance> submitAsync(String yamlPath, String instanceId, State initial) {
-        return asyncExecutor.submit(() -> submit(yamlPath, instanceId, initial));
+        return dispatchExecutor.submit(() -> submit(yamlPath, instanceId, initial));
     }
 
     @Override

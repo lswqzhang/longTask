@@ -14,7 +14,7 @@
 | Maven Modules | 5 |
 | SPI 契约 | 3（`StateStore` / `NodeRegistry` / `VersionResolver`） |
 | Demo 节点 / NodeExecutor | 10 个节点 / 9 个实现（`extractImageNode` 被两个节点复用） |
-| 集成测试 | `longtask-test` 12 类 / 28 例 + `longtask-store-json` 3 例 = 31 例全绿 |
+| 集成测试 | `longtask-test` 15 类 / 33 例 + `longtask-store-json` 3 例 = 36 例全绿 |
 | 指数退避封顶 | 5 min（`MAX_BACKOFF_MS = 5L * 60L * 1000L`） |
 | 当前版本 | `1.0.0` |
 | 对齐提交 | `82b42b6` + 工作区清理（`default-*` fallback 实装、死字段删除、`retry.backoff` 解析修复） |
@@ -123,7 +123,7 @@
 - 产物：
   - `BaseEngineTest`（in-memory engine 装配：`Executors.newFixedThreadPool(8)` + `InMemoryStateStore` + `SimpleNodeRegistry`，flow 取 `src/test/resources/flow.yaml`）
   - `InMemoryStateStore`、`SimpleNodeRegistry`
-  - 12 个测试类（详见 §8）
+  - 15 个测试类（详见 §8）
 
 ---
 
@@ -209,7 +209,7 @@ stateDiagram-v2
 
 ## 4. 引擎执行循环
 
-`DagScheduler` 使用就绪队列 + `ExecutorService`：每次出队一批互不依赖的节点并行执行，`CountDownLatch` 等本批全部结束；任一节点失败立即短路。
+`DagScheduler` 使用就绪队列 + `ExecutorService` 的**流水线调度**：按空闲槽位（`parallelism - inFlight`）持续派发，worker 一结束就唤醒协调线程补位，不等整批；任一节点失败立即短路。
 
 ### 4.1 submit / run 调用链
 
@@ -227,7 +227,14 @@ DagScheduler.run(instance, graph):
   CancellationRegistry.register(instanceId, 探测 store 中 "__cancel__" 标记)
   try   → runManaged(instance, graph)
   finally → CancellationRegistry.clear(instanceId)
+
+DefaultLongTaskEngine.submitAsync(yamlPath, instanceId, initial):
+  dispatchExecutor.submit(() -> submit(...))
 ```
+
+> `dispatchExecutor` 是引擎自有的 cached 线程池（核心线程数 0、守护线程、`longtask-dispatch-N`），**必须**与注入给 `DagScheduler` 的节点 worker 池分开：
+> 外层包装任务会阻塞到整图结束，若与节点任务共用固定线程池，并发 `submitAsync` 达到池大小时全部包装线程都在等排在身后的节点任务，直接自死锁。
+> 因此业务侧只需按节点吞吐规划 `longtask.executor.max-pool-size`，不必为异步提交预留槽位。`AsyncSubmitIsolationTest` 钉住这一点。
 
 ### 4.2 runManaged 主循环
 
@@ -236,21 +243,31 @@ runManaged():
   1. instance.overall = RUNNING；persist()
   2. pushReady() 把所有"上游全 SUCCESS（或无上游/上游边均未激活）"的节点入队
      ready = ConcurrentLinkedQueue<GraphNode>，scheduled = 去重集合
+     inFlight = AtomicInteger，workerDone = LinkedBlockingQueue<Object>（唤醒信号）
   3. LOOP:
-       drain ready → batch；batch 为空则跳出
-       batch 中每个节点：
-         - if failed 已置位 → 置 SKIPPED + persist + countDown
-         - else executor.submit(runNode(...))：
-              - 成功 → markInactiveBranches()   // 条件边剪枝
-                       pushReady()              // 下游入队
-              - 异常 → failed.set(true)；log.error("graph.nodeFailure")
-         - 任何路径下 finally latch.countDown
-       latch.await()，等待本批全部结束
+       if failed → 等 inFlight 归零（每个 worker 的 finally 必投一个 DONE_SIGNAL）后 break
+       slots = parallelism - inFlight；从 ready 至多取 slots 个组成 batch
+       batch 为空：
+           inFlight == 0 → break
+           否则 awaitWorkerSignal()   // poll(60s)；超时且仍在途则 WARN scheduler.noSignal 后重查
+       逐个派发（一旦 failed 置位即停止派发，未派发的留在 ready 由收尾统一置 SKIPPED）：
+           inFlight++ → executor.submit(worker)
+             RejectedExecutionException（池已 shutdown）→ inFlight--、failed=true、
+                 ERROR graph.submitRejected、停止派发
+           worker：retryExecutor.runNode(...)
+             成功 → markInactiveBranches()   // 条件边剪枝
+                    pushReady()              // 下游入队
+             异常 → failed.set(true)；ERROR graph.nodeFailure
+             finally → inFlight-- ；workerDone.offer(DONE_SIGNAL)
   4. failed        → markUnreachedAsSkipped + overall = FAILED
      allReachedTerminal → overall = SUCCESS       // SUCCESS / SKIPPED 均视为终态
      否则             → overall = FAILED
-  5. persist()；输出 graph.success / graph.failed
+  5. persist()；输出 graph.runComplete + graph.success / graph.failed
 ```
+
+无丢唤醒的关键约定：worker 在 `finally` 里**先** `inFlight.decrementAndGet()` **再**投信号，而下游入队（`pushReady`）发生在递减之前 —— 因此协调线程观察到 `inFlight == 0` 时，所有已完成节点的下游必然已进 `ready`，可以直接收敛退出，不需要额外轮询。
+
+> 旧实现是「drain 整批 → `latch.await()` 等整批」的波次屏障：一个慢节点会把同批快节点的下游整体推迟。`PipelineSchedulingTest` 用「慢根节点 ‖ 快根节点→快下游」的时间戳先后关系把这条行为钉住。
 
 ### 4.3 条件路由（`GraphEdge.isActive`）
 
@@ -261,7 +278,10 @@ runManaged():
 调度器两处在用：
 
 - `pushReady`：只统计**活跃**上游边；无活跃上游且该节点确有入边时不会入队（等上游落定后由 `markInactiveBranches` 处理）。
-- `markInactiveBranches`：每个节点执行完调用。仅当某 PENDING 节点的**所有上游均已终态**且**至少一条边未激活**时，才置 SKIPPED + persist —— 刻意保守，避免在分流节点的业务状态键还没写入时过早剪枝。
+- `markInactiveBranches`：每个节点执行完调用。仅当某 PENDING 节点的**所有上游均已终态**且**至少一条边未激活**时，才置 SKIPPED + persist —— 刻意保守，避免在分流节点的业务状态键还没写入时过早剪枝。剪枝时输出 `graph.branchPruned` WARN，逐条列出未激活边的 `GraphEdge.unsatisfiedReason`。
+
+`GraphEdge.unsatisfiedReason(snapshot)` 是 `isActive` 的诊断版：条件已满足返回 null，否则返回人类可读原因，并区分两种情况 ——
+`state[key]` **键从未被写入**（上游节点漏产出决策键，最容易整支分支静默全灭）与**值不匹配**（附上实际值）。`GraphEdgeConditionTest` 覆盖三分支。
 
 `isAlternativeUpstream`（配合 `StateGraph.isReachable`）处理汇聚点场景：若节点 N 同时被 `U -> N`（条件边）与 `V -> N`（无条件边）指向，且图中 `V` 可达 `U`，则 `U` 不阻塞 N —— 否则 `V -> U -> N` 与 `V -> N` 并存时 N 会永远等待那条未激活的分支。
 
@@ -440,6 +460,9 @@ resume(id)   // 复用上面的恢复 + 调度循环
 | `VersionCompatTest` | 同版本 resume 可跑；跨 MAJOR resume 抛 `IncompatibleGraphVersionException`；`SemVer` 解析与比较。 |
 | `YamlValidationTest` | 7 例：缺 `version`、`id` 重复、边指向未知节点、有环、`entry` 缺失、`name` 超长、`retry.backoff` 非法。 |
 | `GraphDefaultsTest` | 3 例：注入的 `defaultTimeout`/`defaultRetry` 生效且被节点级声明覆盖；裸 `new YamlGraphParser()` 保持旧的 `5min`/`NONE` 缺省；引擎把注入的 `YamlGraphParser` 一路传到 `NodeContext.timeout()`。 |
+| `GraphEdgeConditionTest` | 3 例：`GraphEdge.unsatisfiedReason` 在已激活/无条件时返回 null；键从未写入时报"从未被写入"；值不匹配时带上实际值。 |
+| `PipelineSchedulingTest` | 慢根节点与「快根节点→快下游」并发时，下游必须在慢节点结束**之前**跑完（钉住流水线，防退回波次屏障）。 |
+| `AsyncSubmitIsolationTest` | 池大小 = 并发 `submitAsync` 数时仍能全部在 15s 内完成（钉住 dispatch 池与节点 worker 池分离，防自死锁）。 |
 | `CustomStateStoreTest` | 注入的 `InMemoryStateStore` 被引擎使用（`store.size()==1`）。 |
 | `LoggingTest` / `BadCaseLogTest` | `node.start / node.success / graph.start / graph.success` 事件；失败路径 `node.failed` + `BAD_CASE` Marker；重试耗尽的 error 文本可见。 |
 | `RuntimeHardeningTest` | 6 例：`retry` 重置目标及传递下游；条件边只激活匹配分支（`pass=SUCCESS`/`fail=SKIPPED`）；并行检查点落盘仍有效且 attempts 可见；同版本但 YAML 变更后 `resume` 被拒；遗留 `RUNNING` 被 `resume` 归一为 PENDING 后续跑；取消在节点安全检查点生效（`overall=FAILED`、下游 `SKIPPED`、`__cancel__` 标记）。 |
@@ -453,7 +476,7 @@ resume(id)   // 复用上面的恢复 + 调度循环
 | --- | --- | --- | --- | --- |
 | `longtask.store.type` | string | `json` | 是 | 目前仅支持 `json`；其它值启动即 `IllegalStateException` |
 | `longtask.store.json.path` | string | `./data/longtask` | 是 | `*.json` 实例根目录（`Map<String,String>` 形式读取） |
-| `longtask.executor.max-pool-size` | int | `16` | 是 | **同时**决定 `Executors.newFixedThreadPool` 线程数与 `DagScheduler.parallelism` |
+| `longtask.executor.max-pool-size` | int | `16` | 是 | **同时**决定 `Executors.newFixedThreadPool` 线程数与 `DagScheduler.parallelism`；只服务节点 worker，`submitAsync` 另用引擎自有的 dispatch 池 |
 | `longtask.default-timeout` | Duration | `5min` | 是 | 注入 `YamlGraphParser`，作为**未声明 `timeout:` 的节点**的缺省超时 |
 | `longtask.default-retry.{max-attempts,interval-ms,backoff}` | int/long/string | `1 / 1000 / FIXED` | 是 | 同上，作为**未声明 `retry:` 的节点**的缺省重试策略 |
 | `longtask.demo.enabled` | bool | `true` | 是（demo） | `DemoRunner` + `DemoOperatorsRunner` 总开关，`@Value` 读取 |
@@ -484,6 +507,9 @@ Demo 节点用 Log4j2 `BAD_CASE` Marker 标记关键错误路径，可由 `Loggi
 | --- | --- | --- |
 | `graph.start` | `DagScheduler.runManaged` 入口 | `instanceId, graphId, graphVersion, nodes, parallelism` |
 | `graph.nodeFailure` | worker 内 `runNode` 抛异常（含取消） | `nodeId, cause` |
+| `graph.branchPruned` | 条件边剪枝把 PENDING 节点置 SKIPPED | `instanceId, nodeId, unsatisfiedEdges`（逐条含期望值/实际值，键缺失会显式标注） |
+| `graph.submitRejected` | 节点 worker 池已 `shutdown`，无法派发 | `instanceId, nodeId, cause`（整图随即判 FAILED） |
+| `scheduler.noSignal` | 协调线程 60s 没收到 worker 结束信号但仍有在途节点 | `instanceId, inFlight`（理论不应发生，出现即说明信号丢失） |
 | `graph.runComplete` | 主循环退出 | `instanceId, statuses(全节点状态摘要)` |
 | `graph.success` / `graph.failed` | 整体终态 | `instanceId, graphId` |
 | `graph.version_drift` | 同 MAJOR 但 MINOR/PATCH 不同 | `instanceId, stored, current` |
@@ -531,6 +557,7 @@ record NodeContext(
 | 写冲突 | `persistCheckpoint` 用 `save(instance, loadedVersion)`，冲突抛 `OptimisticLockException` 且**不吞** | 自建 store 必须实现带 `expectedVersion` 的条件更新（`UPDATE ... WHERE version = ?`，影响 0 行即抛），否则等于放弃保护 |
 | 冲突处置 | 框架**不内置自动重试**（`cancel()` 是唯一例外，见下） | 捕获后自行决策：重新派发 / 业务侧重试 `submit` / 放弃并记录 stale |
 | 快照一致性 | `TaskInstance.mutateAndCheckpoint` 在实例锁内"改状态 + 落盘"，并行节点不会交错写 | 不要绕过框架直接 mutate `TaskInstance` |
+| 并发容量 | 节点 worker 池由注入方持有（`longTaskExecutor`，`destroyMethod = "shutdown"`），`parallelism` 决定同时在跑的节点数，调度按空闲槽位补位；`submitAsync` 走引擎自有的守护 dispatch 池，不占 worker 池 | 池大小按节点吞吐规划；若提前 `shutdown` worker 池，未派发的节点不会被启动、整图判 FAILED 并输出 `graph.submitRejected` |
 | 崩溃接管 | `submit` 幂等可重入：同 instance 再次提交 = 校验版本后从最新持久化状态续跑 | 检测到卡死后**直接改 StateStore** 把 RUNNING 节点重置为 PENDING，再派发到另一 JVM |
 | `resume`/`retry`/`cancel` | 内部先 mutate 再写共享 store，随后立即进入本地调度 | **owner-only**：只对当前持有该实例的 JVM 调用；跨 JVM 改状态请直接操作 `StateStore`，不要走本接口 |
 | 取消 | `cancel()` 写 `__cancel__` 标记，乐观锁冲突时**自动重试最多 5 次**（退避 `50ms × attempt`）；worker 在尝试开始前 / 落盘冲突时 / `ctx.cancellationRequested()` 三处感知 | 长耗时节点应主动轮询 `ctx.cancellationRequested()` —— `cancel` **不会中断正在执行的节点**，只在节点边界生效 |

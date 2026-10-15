@@ -18,16 +18,20 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * DAG 拓扑调度器:
  * - 维护一个就绪队列, 节点所有上游 SUCCESS 时入队
- * - 线程池并发执行; 节点结束立刻 persist
+ * - 线程池并发执行, 按空闲槽位持续派发(流水线化, 不等整批); 节点结束立刻 persist
  * - 任一节点 FAILED 时整图 FAILED(后续未跑节点置 SKIPPED)
  * - resume 时跳过 SUCCESS 节点, 续跑 PENDING / FAILED 节点
  *
@@ -43,6 +47,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class DagScheduler {
 
     private static final Logger log = LoggerFactory.getLogger(DagScheduler.class);
+
+    /** worker 结束时投给协调线程的信号体, 内容无意义, 只用于唤醒. */
+    private static final Object DONE_SIGNAL = new Object();
 
     private final StateStore store;
     private final NodeRegistry registry;
@@ -86,38 +93,60 @@ public final class DagScheduler {
         AtomicBoolean failed = new AtomicBoolean(false);
         ConcurrentLinkedQueue<GraphNode> ready = new ConcurrentLinkedQueue<>();
         Set<String> scheduled = ConcurrentHashMap.newKeySet();
+        AtomicInteger inFlight = new AtomicInteger();
+        BlockingQueue<Object> workerDone = new LinkedBlockingQueue<>();
         pushReady(instance, graph, ready, scheduled);
 
+        // 流水线调度: 有空闲槽位就补节点, 不等整批. worker 结束后投信号唤醒本线程,
+        // 其下游随即进入 ready 并被派发 —— 慢节点不再拖住同批快节点的下游.
         while (true) {
-            List<GraphNode> batch = new ArrayList<>();
-            GraphNode n;
-            while ((n = ready.poll()) != null) batch.add(n);
-            if (batch.isEmpty()) break;
-
-            CountDownLatch latch = new CountDownLatch(batch.size());
-            for (GraphNode node : batch) {
-                if (failed.get()) {
-                    instance.setNodeStatus(node.id(), NodeStatus.SKIPPED);
-                    persist(instance);
-                    latch.countDown();
-                    continue;
+            if (failed.get()) {
+                while (inFlight.get() > 0) {
+                    awaitWorkerSignal(instance, inFlight, workerDone);
                 }
-                executor.submit(() -> {
-                    try {
-                        retryExecutor.runNode(instance, graph, instance.state(), node.id(), () -> persist(instance));
-                        if (!failed.get()) {
-                            markInactiveBranches(instance, graph);
-                            pushReady(instance, graph, ready, scheduled);
-                        }
-                    } catch (Exception e) {
-                        failed.set(true);
-                        log.error("graph.nodeFailure nodeId={} cause={}", node.id(), e.getMessage());
-                    } finally {
-                        latch.countDown();
-                    }
-                });
+                break;
             }
-            latch.await();
+
+            int slots = parallelism - inFlight.get();
+            List<GraphNode> batch = new ArrayList<>();
+            if (slots > 0) {
+                GraphNode n;
+                while (batch.size() < slots && (n = ready.poll()) != null) batch.add(n);
+            }
+            if (batch.isEmpty()) {
+                if (inFlight.get() == 0) break;
+                awaitWorkerSignal(instance, inFlight, workerDone);
+                continue;
+            }
+
+            for (GraphNode node : batch) {
+                if (failed.get()) break;
+                inFlight.incrementAndGet();
+                try {
+                    executor.submit(() -> {
+                        try {
+                            retryExecutor.runNode(instance, graph, instance.state(), node.id(), () -> persist(instance));
+                            if (!failed.get()) {
+                                markInactiveBranches(instance, graph);
+                                pushReady(instance, graph, ready, scheduled);
+                            }
+                        } catch (Exception e) {
+                            failed.set(true);
+                            log.error("graph.nodeFailure nodeId={} cause={}", node.id(), e.getMessage());
+                        } finally {
+                            inFlight.decrementAndGet();
+                            workerDone.offer(DONE_SIGNAL);
+                        }
+                    });
+                } catch (RejectedExecutionException rejected) {
+                    // 线程池已关闭: 必须回滚在途计数, 否则协调线程永远等不到信号.
+                    inFlight.decrementAndGet();
+                    failed.set(true);
+                    log.error("graph.submitRejected instanceId={} nodeId={} cause={}",
+                            instance.instanceId(), node.id(), rejected.getMessage());
+                    break;
+                }
+            }
         }
         log.info("graph.runComplete instanceId={} statuses={}", instance.instanceId(),
                 nodeStatusSummary(instance));
@@ -140,6 +169,17 @@ public final class DagScheduler {
             log.warn("graph.failed instanceId={} graphId={}", instance.instanceId(), graph.id());
         }
         return instance;
+    }
+
+    /**
+     * 等待任意一个 worker 结束. 超时只为兜住"信号丢失"这类理论缺陷 —— 超时后回到主循环重新
+     * 检查在途数, 不会静默永久阻塞.
+     */
+    private void awaitWorkerSignal(TaskInstance instance, AtomicInteger inFlight,
+                                   BlockingQueue<Object> signals) throws InterruptedException {
+        if (signals.poll(60, TimeUnit.SECONDS) == null && inFlight.get() > 0) {
+            log.warn("scheduler.noSignal instanceId={} inFlight={}", instance.instanceId(), inFlight.get());
+        }
     }
 
     /** 在 resume / retry 入口做版本检查. */
@@ -231,23 +271,26 @@ public final class DagScheduler {
         Map<String, Object> snapshot = instance.state().snapshot();
         for (GraphNode node : graph.nodes().values()) {
             if (instance.statusOf(node.id()) != NodeStatus.PENDING) continue;
-            // 仅当所有上游边都在 *终态* (SUCCESS/FAILED/SKIPPED) 且不活跃时才把本节点
+            // 仅当所有上游边都在 *终态* (SUCCESS/FAILED/SKIPPED) 且有边不活跃时才把本节点
             // 标为 SKIPPED. 上游仍是 PENDING/RUNNING 的边应等到其落定后再判断, 避免在
-            // 条件路由场景下过早 SKIPPED (例如 publicationDecision 还没写入时).
+            // 条件路由场景下过早剪枝(上游还没来得及把决策键写进 State).
             boolean allTerminal = true;
-            boolean anyInactive = false;
+            List<String> unsatisfiedEdges = new ArrayList<>();
             for (String up : graph.upstreamOf(node.id())) {
                 NodeStatus ups = instance.statusOf(up);
                 if (ups != NodeStatus.SUCCESS && ups != NodeStatus.FAILED && ups != NodeStatus.SKIPPED) {
                     allTerminal = false;
                     break;
                 }
-                GraphEdge edge = graph.edge(up, node.id());
-                if (!edge.isActive(snapshot)) {
-                    anyInactive = true;
+                String reason = graph.edge(up, node.id()).unsatisfiedReason(snapshot);
+                if (reason != null) {
+                    unsatisfiedEdges.add(reason);
                 }
             }
-            if (allTerminal && anyInactive) {
+            if (allTerminal && !unsatisfiedEdges.isEmpty()) {
+                // 分支被剪掉是"静默少干活"的高发区: 把未激活的原因落到日志, 尤其是键从未被写入的情形.
+                log.warn("graph.branchPruned instanceId={} nodeId={} unsatisfiedEdges={}",
+                        instance.instanceId(), node.id(), unsatisfiedEdges);
                 instance.setNodeStatus(node.id(), NodeStatus.SKIPPED);
                 persist(instance);
             }

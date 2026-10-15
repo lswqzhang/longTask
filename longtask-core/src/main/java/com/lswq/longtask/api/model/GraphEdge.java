@@ -30,4 +30,18 @@ public record GraphEdge(String from, String to, String whenStateKey, String when
     public boolean isActive(Map<String, Object> state) {
         return whenStateKey == null || whenStateEquals.equals(String.valueOf(state.get(whenStateKey)));
     }
+
+    /**
+     * 条件未满足时的人类可读原因; 无条件边或已激活的边返回 {@code null}.
+     * 区分"键从未被写入"与"值不匹配", 前者通常是上游节点忘了产出决策键, 会让分支静默全灭.
+     */
+    public String unsatisfiedReason(Map<String, Object> state) {
+        if (whenStateKey == null || isActive(state)) return null;
+        if (!state.containsKey(whenStateKey)) {
+            return from + "->" + to + " 要求 state[" + whenStateKey + "]='" + whenStateEquals
+                    + "', 但该键从未被写入";
+        }
+        return from + "->" + to + " 要求 state[" + whenStateKey + "]='" + whenStateEquals
+                + "', 实际值='" + state.get(whenStateKey) + "'";
+    }
 }
