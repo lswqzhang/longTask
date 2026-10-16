@@ -102,7 +102,10 @@ public final class RetryExecutor {
                 log.warn("node.retry nodeId={} attempt={} nextAttempt={} backoffMs={} cause={}",
                         nodeId, attempt, attempt + 1, backoff, e.getMessage());
                 if (backoff > 0) Thread.sleep(backoff);
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                // Error (NoClassDefFoundError / StackOverflowError 等) 同样要落终态:
+                // 若只接 Exception, 它会穿过 worker 的 Future 被静默丢弃, 节点永远停在 RUNNING.
+                // Error 不参与重试, 与业务异常一样直接 FAILED.
                 long ms = (System.nanoTime() - t0) / 1_000_000L;
                 markFailed(instance, nodeId, attempt, e, ms, checkpoint);
                 clearMdc();

@@ -6,6 +6,7 @@ import com.lswq.longtask.api.exception.IncompatibleGraphVersionException;
 import com.lswq.longtask.api.exception.OptimisticLockException;
 import com.lswq.longtask.api.model.GraphNode;
 import com.lswq.longtask.api.model.NodeStatus;
+import com.lswq.longtask.api.model.ReservedKeys;
 import com.lswq.longtask.api.model.State;
 import com.lswq.longtask.api.model.StateGraph;
 import com.lswq.longtask.api.model.TaskInstance;
@@ -14,7 +15,6 @@ import com.lswq.longtask.api.spi.StateStore;
 import com.lswq.longtask.api.spi.VersionResolver;
 import com.lswq.longtask.internal.YamlHash;
 import com.lswq.longtask.parser.YamlGraphParser;
-import com.lswq.longtask.scheduler.CancellationRegistry;
 import com.lswq.longtask.scheduler.DagScheduler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -103,6 +103,12 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
         } catch (GraphValidationException e) {
             log.error("engine.submit.graphValidation msg={}", e.getMessage());
             throw e;
+        } catch (RuntimeException | Error e) {
+            // 类型化异常 (IncompatibleGraphVersionException / OptimisticLockException /
+            // TaskCancelledException 等) 都是 RuntimeException 的子类, 必须原样抛出,
+            // 让调用方能按类型分支处理; 只有真正的受检异常才包一层.
+            log.error("engine.submit.error msg={}", e.getMessage(), e);
+            throw e;
         } catch (Exception e) {
             log.error("engine.submit.error msg={}", e.getMessage(), e);
             throw new RuntimeException(e);
@@ -126,8 +132,8 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
             String yaml = YamlHash.yamlText(yamlPath);
             StateGraph graph = parser.parse(yaml);
             scheduler.checkDefinition(instance, graph, YamlHash.sha256(yaml));
-            if (instance.errorOf("__cancel__") != null) {
-                instance.setError("__cancel__", null);
+            if (instance.errorOf(ReservedKeys.CANCEL) != null) {
+                instance.setError(ReservedKeys.CANCEL, null);
                 instance.setOverall(NodeStatus.PENDING);
                 for (String nodeId : instance.nodeStatusMap().keySet()) {
                     if (instance.statusOf(nodeId) == NodeStatus.RUNNING
@@ -143,6 +149,10 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
             return scheduler.run(instance, graph);
         } catch (IncompatibleGraphVersionException e) {
             log.error("engine.resume.error msg={}", e.getMessage());
+            throw e;
+        } catch (RuntimeException | Error e) {
+            // 同 submit: 类型化异常原样抛出, 不再裹成 RuntimeException.
+            log.error("engine.resume.error msg={}", e.getMessage(), e);
             throw e;
         } catch (Exception e) {
             log.error("engine.resume.error msg={}", e.getMessage(), e);
@@ -194,10 +204,9 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
 
     @Override
     public TaskInstance cancel(String instanceId) {
-        CancellationRegistry.register(instanceId, () -> {
-            TaskInstance current = store.load(instanceId).orElse(null);
-            return current != null && "cancelled by user".equals(current.errorOf("__cancel__"));
-        });
+        // 不在这里往 CancellationRegistry 注册探测: 本 JVM 若正在跑该实例, DagScheduler.run 入口
+        // 已经注册了同样的"查 store"探测; 若没在跑, 注册只会让静态表永久残留一个条目.
+        // 取消靠写 ReservedKeys.CANCEL 标记传播, worker 在下一次尝试前/落盘冲突时自行发现.
         // 取消写标记可能被正在运行的节点抢占乐观锁; 重试几次, 每次重新加载最新版本.
         OptimisticLockException lastConflict = null;
         for (int attempt = 1; attempt <= 5; attempt++) {
@@ -208,7 +217,7 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
                         + " with status " + instance.overall());
             }
             instance.setOverall(NodeStatus.FAILED);
-            instance.setError("__cancel__", "cancelled by user");
+            instance.setError(ReservedKeys.CANCEL, ReservedKeys.CANCELLED_BY_USER);
             try {
                 store.save(instance, instance.loadedVersion());
                 instance.setLoadedVersion(instance.version());

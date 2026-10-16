@@ -45,8 +45,9 @@ import java.util.concurrent.Future;
  *
  * <h3>乐观锁策略</h3>
  *
- * 框架不内置 {@link com.lswq.longtask.api.exception.OptimisticLockException}
- * 的自动重试. 调用方 (通常是消息层 / 派发器) 应捕获后决定:
+ * 框架不为节点边界检查点自动重试
+ * {@link com.lswq.longtask.api.exception.OptimisticLockException}.
+ * 调用方 (通常是消息层 / 派发器) 应捕获后决定:
  * <ul>
  *   <li>重新派发到另一 JVM (适用 message redelivery / 双写场景);</li>
  *   <li>在业务侧重试 {@code submit(...)} (适用同 JVM 串行调用);</li>

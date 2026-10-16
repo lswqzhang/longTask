@@ -1,6 +1,8 @@
 package com.lswq.longtask.store.json;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
@@ -14,9 +16,16 @@ import com.lswq.longtask.api.spi.StateStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -24,6 +33,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
 /**
@@ -35,19 +46,53 @@ import java.util.stream.Stream;
  * {@code version} 字段, 与 {@code expectedVersion} 不一致时抛
  * {@link OptimisticLockException}. 旧版本未带 {@code version} 字段的文件
  * 反序列化时默认 {@code version=0L} (与新建实例一致).</p>
+ *
+ * <h2>跨进程加固</h2>
+ *
+ * <ul>
+ *   <li><b>咨询锁</b>: 带版本写的"读-校验-写"临界区用 sidecar {@code <instanceId>.lock} 上的
+ *       {@link FileLock} 串行化, 最多等 {@code 2000ms}, 超时抛 {@link IllegalStateException};
+ *       文件系统不支持咨询锁时一次性 WARN 后退化为仅进程内串行.</li>
+ *   <li><b>落盘</b>: rename 前对临时文件 {@code getFD().sync()} (只 fsync 文件, 不 fsync 目录),
+ *       可用构造参数关闭.</li>
+ *   <li><b>降级可见</b>: {@code ATOMIC_MOVE} 不被支持时先打一次 WARN 再用普通 rename.</li>
+ *   <li><b>文件名碰撞</b>: {@code safeName} 会把 {@code order/1} 与 {@code order_1} 折成同一个文件,
+ *       读写时校验快照内的 {@code instanceId} 与请求一致, 不一致直接拒绝而不是静默互相覆盖.</li>
+ *   <li><b>坏快照</b>: 未知字段被忽略(便于前后兼容), 但状态枚举名 / 版本号无法解析会包成
+ *       {@link CorruptedStateStoreException}; {@link #listByStatus} 跳过坏文件并打 WARN.</li>
+ * </ul>
  */
 public class JsonFileStateStore implements StateStore {
 
     private static final Logger log = LoggerFactory.getLogger(JsonFileStateStore.class);
 
+    /** 等待 sidecar 咨询锁的上限, 超时即放弃而不是无限挂住调用线程. */
+    private static final long LOCK_TIMEOUT_MS = 2_000L;
+
+    /** 轮询咨询锁的间隔. */
+    private static final long LOCK_POLL_MS = 25L;
+
     private final Path rootDir;
     private final ObjectMapper mapper;
+    private final boolean fsync;
+    private final AtomicBoolean fileLockSupported = new AtomicBoolean(true);
+    private final AtomicBoolean warnedAtomicMove = new AtomicBoolean(false);
 
     public JsonFileStateStore(Path rootDir) {
+        this(rootDir, true);
+    }
+
+    /**
+     * @param fsync rename 前是否强制刷盘. 打开时每个检查点多一次 fsync, 换来崩溃后
+     *              不会读到"已 rename 但内容未落"的快照.
+     */
+    public JsonFileStateStore(Path rootDir, boolean fsync) {
         this.rootDir = rootDir;
+        this.fsync = fsync;
         this.mapper = new ObjectMapper()
                 .registerModule(new JavaTimeModule())
                 .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
+                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                 .setSerializationInclusion(JsonInclude.Include.NON_NULL);
         try {
             Files.createDirectories(rootDir);
@@ -67,17 +112,29 @@ public class JsonFileStateStore implements StateStore {
 
     @Override
     public synchronized void save(TaskInstance instance, long expectedVersion) {
+        if (fileLockSupported.get()) {
+            try {
+                withFileLock(instance.instanceId(), () -> saveChecked(instance, expectedVersion));
+                return;
+            } catch (IOException | UnsupportedOperationException e) {
+                // NFS / 某些容器挂载不支持进程间咨询锁: 不能因此让整条流水线写不进盘.
+                if (fileLockSupported.compareAndSet(true, false)) {
+                    log.warn("store.fileLockUnsupported dir={} cause={} -- 带版本写退化为进程内串行",
+                            rootDir, e.toString());
+                }
+            }
+        }
+        saveChecked(instance, expectedVersion);
+    }
+
+    /** 带版本写的临界区: 先做归属与版本校验, 再落盘. */
+    private void saveChecked(TaskInstance instance, long expectedVersion) {
         Path target = rootDir.resolve(safeName(instance.instanceId()) + ".json");
         if (Files.exists(target)) {
-            long currentVersion;
-            try {
-                Snapshot existing = mapper.readValue(target.toFile(), Snapshot.class);
-                currentVersion = existing == null ? -1L : existing.version;
-            } catch (IOException e) {
-                throw new RuntimeException("Failed to read existing snapshot for version check: " + target, e);
-            }
-            if (currentVersion != expectedVersion) {
-                throw new OptimisticLockException(instance.instanceId(), expectedVersion, currentVersion);
+            Snapshot existing = readSnapshot(target);
+            requireOwner(existing, instance.instanceId(), target);
+            if (existing.version != expectedVersion) {
+                throw new OptimisticLockException(instance.instanceId(), expectedVersion, existing.version);
             }
         } else {
             // 文件不存在: 仅 expectedVersion=0 (新建实例) 合法; 其它情况视作冲突.
@@ -86,6 +143,46 @@ public class JsonFileStateStore implements StateStore {
             }
         }
         saveInternal(instance);
+    }
+
+    private void withFileLock(String instanceId, Runnable body) throws IOException {
+        Path lockFile = rootDir.resolve(safeName(instanceId) + ".lock");
+        try (FileChannel channel = FileChannel.open(lockFile,
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+            FileLock lock = tryLockWithinTimeout(channel, lockFile, instanceId);
+            try {
+                body.run();
+            } finally {
+                lock.release();
+            }
+        }
+    }
+
+    private FileLock tryLockWithinTimeout(FileChannel channel, Path lockFile, String instanceId)
+            throws IOException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(LOCK_TIMEOUT_MS);
+        while (true) {
+            FileLock lock = null;
+            try {
+                lock = channel.tryLock();
+            } catch (OverlappingFileLockException heldByThisJvm) {
+                // 本类写路径全程持有监视器, 只有外部代码绕锁才会走到这里:
+                // 按争抢处理等它释放, 不能退化成无锁写.
+            }
+            if (lock != null) {
+                return lock;
+            }
+            if (System.nanoTime() >= deadline) {
+                throw new IllegalStateException("Timed out after " + LOCK_TIMEOUT_MS + " ms waiting for "
+                        + "state-store lock on instance " + instanceId + " (" + lockFile + ")");
+            }
+            try {
+                Thread.sleep(LOCK_POLL_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while waiting for state-store lock on instance " + instanceId, e);
+            }
+        }
     }
 
     private void saveInternal(TaskInstance instance) {
@@ -97,12 +194,24 @@ public class JsonFileStateStore implements StateStore {
             throw new RuntimeException("Failed to create checkpoint temp file for " + target, e);
         }
         try {
-            mapper.writeValue(tmp.toFile(), Snapshot.of(instance));
+            // writeValue(OutputStream) 会关闭目标流, fd 就废了, 所以先序列化字节再写.
+            byte[] payload = mapper.writeValueAsBytes(Snapshot.of(instance));
+            try (FileOutputStream out = new FileOutputStream(tmp.toFile())) {
+                out.write(payload);
+                out.flush();
+                if (fsync) {
+                    out.getFD().sync();
+                }
+            }
             try {
-                Files.move(tmp, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            } catch (java.nio.file.AtomicMoveNotSupportedException atomicFail) {
-                Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException atomicFail) {
+                // 静默降级会让人以为读者永远拿不到半写快照, 第一次降级必须出现在日志里.
+                if (warnedAtomicMove.compareAndSet(false, true)) {
+                    log.warn("store.atomicMoveUnsupported dir={} cause={} -- 后续改用普通 rename, 读者可能看到半写快照",
+                            rootDir, atomicFail.getMessage());
+                }
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (IOException e) {
             throw new RuntimeException("Failed to save " + target, e);
@@ -119,12 +228,9 @@ public class JsonFileStateStore implements StateStore {
     public Optional<TaskInstance> load(String instanceId) {
         Path target = rootDir.resolve(safeName(instanceId) + ".json");
         if (!Files.exists(target)) return Optional.empty();
-        try {
-            Snapshot s = mapper.readValue(target.toFile(), Snapshot.class);
-            return Optional.of(s.toInstance());
-        } catch (IOException e) {
-            throw new CorruptedStateStoreException("Failed to load checkpoint " + target, e);
-        }
+        Snapshot s = readSnapshot(target);
+        requireOwner(s, instanceId, target);
+        return Optional.of(toInstance(s, target));
     }
 
     @Override
@@ -134,6 +240,13 @@ public class JsonFileStateStore implements StateStore {
             Files.deleteIfExists(target);
         } catch (IOException e) {
             log.warn("delete failed instanceId={} msg={}", instanceId, e.getMessage());
+            return;
+        }
+        // sidecar 锁文件删不掉不影响正确性(下次写会重建), 只有 Windows 上被别的 JVM 持有时才会失败.
+        try {
+            Files.deleteIfExists(rootDir.resolve(safeName(instanceId) + ".lock"));
+        } catch (IOException e) {
+            log.warn("store.lockFileDeleteFailed instanceId={} msg={}", instanceId, e.getMessage());
         }
     }
 
@@ -145,10 +258,12 @@ public class JsonFileStateStore implements StateStore {
             stream.filter(p -> p.getFileName().toString().endsWith(".json"))
                     .forEach(p -> {
                         try {
-                            Snapshot s = mapper.readValue(p.toFile(), Snapshot.class);
-                            TaskInstance ti = s.toInstance();
+                            TaskInstance ti = toInstance(readSnapshot(p), p);
                             if (ti.overall() == status) out.add(ti);
-                        } catch (IOException ignored) {}
+                        } catch (RuntimeException e) {
+                            // 单个坏快照不该让整张列表消失, 但也不能静默: 扫不到等于丢任务.
+                            log.warn("store.unreadableSnapshot file={} cause={}", p, e.toString());
+                        }
                     });
         } catch (IOException e) {
             log.warn("listByStatus failed msg={}", e.getMessage());
@@ -157,12 +272,42 @@ public class JsonFileStateStore implements StateStore {
         return out;
     }
 
+    private Snapshot readSnapshot(Path target) {
+        try {
+            return mapper.readValue(target.toFile(), Snapshot.class);
+        } catch (IOException e) {
+            throw new CorruptedStateStoreException("Failed to load checkpoint " + target, e);
+        }
+    }
+
+    /** 拒绝折名碰撞: {@code order/1} 与 {@code order_1} 会落到同一个文件, 不能静默互相覆盖. */
+    private static void requireOwner(Snapshot snapshot, String instanceId, Path target) {
+        if (snapshot == null) {
+            throw new CorruptedStateStoreException("Empty checkpoint snapshot at " + target, null);
+        }
+        if (snapshot.instanceId != null && !snapshot.instanceId.equals(instanceId)) {
+            throw new IllegalArgumentException("Instance id collision at " + target + ": requested=" + instanceId
+                    + " but the file holds instance " + snapshot.instanceId
+                    + " (instance ids must not fold to the same file name)");
+        }
+    }
+
+    private static TaskInstance toInstance(Snapshot snapshot, Path target) {
+        try {
+            return snapshot.toInstance();
+        } catch (RuntimeException e) {
+            // 未知状态枚举名 / 非法 version 字符串属于快照损坏, 不能透传裸 IllegalArgumentException.
+            throw new CorruptedStateStoreException("Invalid checkpoint snapshot at " + target, e);
+        }
+    }
+
     private static String safeName(String id) {
         if (id == null || id.isBlank()) return "_blank_";
         return id.replaceAll("[^a-zA-Z0-9._-]", "_");
     }
 
     /** 持久化结构(POJO). */
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public static final class Snapshot {
         public String instanceId;
         public String graphId;

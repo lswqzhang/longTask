@@ -327,7 +327,7 @@ record NodeResult(Map<String, Object> stateUpdates) {
 | 不抛 | 节点 `SUCCESS` |
 | `RetryableException` | 按 `RetryPolicy` 退避重试；耗尽后 `FAILED` |
 | 其它 `RuntimeException` | 立即 `FAILED`，不重试 |
-| `Error` | 同上，立即 `FAILED` |
+| `Error` | 同上，立即 `FAILED`；节点错误文本照常写入 `nodeErrors`，整图判 `FAILED`（框架按 `Throwable` 兜底，`NoClassDefFoundError` 这类不会消失在 worker 线程里） |
 
 推荐：所有"瞬时错误"（网络抖动、对端繁忙、限流）抛 `RetryableException`；所有"业务错误"（参数非法、上游缺失）抛普通 `RuntimeException`，让 FAILED 信号快速传递。
 
@@ -429,6 +429,13 @@ public interface LongTaskEngine {
 }
 ```
 
+`nodeErrors` 里以 `__` 开头的键是**框架保留键**（`ReservedKeys`），业务节点请勿写入或复用：
+
+| 保留键 | 含义 |
+| --- | --- |
+| `__cancel__` = `cancelled by user` | 取消意图标记，跨 JVM 通过共享 store 生效 |
+| `__skipped_by_failure__:<失败节点 id>` | 该节点是因上游失败/整图中止被兜底置 SKIPPED 的（区分"本该跳过"的剪枝型 SKIPPED），`resume` 会把它复位重跑 |
+
 ### 6.1 提交（submit / submitAsync）
 
 ```java
@@ -466,6 +473,8 @@ engine.retry("order-2025-001", "imageUploadNode");
 
 查找顺序是先按 `id`、找不到再按 `type`（多个节点同 type 时取第一个）。上游已 SUCCESS 的节点保留状态不被重算。
 
+复位范围是「目标节点 + 其传递下游」的闭包，**不含**与目标无上下游关系的兄弟分支。所以一次失败的整图里被兜底置 SKIPPED 的无关节点要靠 `resume` 来救（见 §6.5）；`retry` 只保证闭包内的节点回到 PENDING，同时清掉它们身上的 `__skipped_by_failure__` 标记，避免留下过期的失败归因。
+
 ### 6.4 取消（cancel）
 
 ```java
@@ -473,6 +482,10 @@ engine.cancel("order-2025-001");
 // 整图置 FAILED, 写入 instance.errorOf("__cancel__") = "cancelled by user"
 // 不强制中断正在跑的节点 —— 节点仍会跑完, 但其结果不再推进下游.
 ```
+
+**跑在同一个 JVM 的 `submit`/`resume` 不会以异常收尾。** 取消后调度器在节点边界感知到标记、停止推进下游，主循环照常收敛，最终把 `overall=FAILED`（未执行的节点带 `__skipped_by_failure__` 标记落成 SKIPPED）**落盘后返回该实例**，而不是抛 `TaskCancelledException`，store 里也不会残留 `RUNNING` 节点。
+
+`TaskCancelledException` 因此只作为**框架内部的节点边界信号**存在（`RetryExecutor` 在每次尝试前抛、检查点冲突且确认到 `__cancel__` 时抛），它会被 worker 的 `catch (Throwable)` 收下并收敛成 FAILED 实例 —— 业务侧不需要、也几乎不可能在 `submit`/`resume` 上捕获到它。节点内主动抛它同样是合法的让出方式。
 
 **注意**：`cancel` 是"软取消"，且**框架不会强制中断任何节点**。可用的让出手段：
 
@@ -489,13 +502,25 @@ engine.cancel("order-2025-001");
 TaskInstance ti = engine.resume("order-2025-001");
 // 从 StateStore 加载 instance, 重新解析 yamlPath 指向的 YAML,
 // 校验 graph 版本兼容 (VersionResolver), 然后从所有 PENDING 节点续跑.
-// 已 SUCCESS / RUNNING / FAILED / SKIPPED 的节点不会被重算.
 ```
+
+续跑前 `recoverInterrupted` 会先把上次进程遗留的中间态复位成可续跑：
+
+| 落盘状态 | resume 后 | 说明 |
+| --- | --- | --- |
+| `SUCCESS` | 保持 | 不重算 |
+| `RUNNING` | → `PENDING` 重跑 | 上次进程崩溃/被杀时正在执行的节点 |
+| `FAILED` | 保持 | **不主动复位**：重试失败节点请用 `retry`（或先 `cancel` 再 `resume`，取消态会把 RUNNING/FAILED 一起复位） |
+| `SKIPPED` 且 `nodeErrors` 带 `__skipped_by_failure__` | → `PENDING`、清 error、`attempts=0` 重跑 | 上次只是"没轮到"，这次上游已修好 |
+| `SKIPPED` 且无标记 | 保持 | 条件边剪枝的结果，本来就不该跑；resume 不会把它重新拉起 |
+
+最后一行是 resume 不破坏条件路由的关键：剪枝型 SKIPPED 不带标记，因此反复 resume 也不会让被裁剪的分支复活（`SkippedProvenanceTest.resume_keeps_condition_pruned_node_skipped` 钉住这条）。
 
 适用场景：
 
 - JVM 在节点中途崩溃，重启后从持久化恢复。
 - 集群下把 instance 派发到另一 JVM 续跑（owner 转移）。
+- 修好失败的根节点后救回整张图：`retry(instanceId, 失败节点)` 会复位该节点及其下游，内部再走一次 `resume`，顺带把带 `__skipped_by_failure__` 标记的无关兄弟分支一起重跑，实例可以重新收敛到 SUCCESS（`SkippedProvenanceTest` 钉住）。
 
 ---
 
@@ -527,6 +552,24 @@ nodes:
       intervalMs: 1000
       backoff: EXPONENTIAL
 ```
+
+### 7.1 默认文件 store（`JsonFileStateStore`）的落盘行为
+
+每个实例两个文件，都在 `longtask.store.json.path` 下：
+
+| 文件 | 作用 |
+| --- | --- |
+| `<safe(instanceId)>.json` | 快照本体（临时文件 + fsync + `ATOMIC_MOVE` 落盘，读侧永远看不到半写内容） |
+| `<safe(instanceId)>.lock` | sidecar 咨询锁，**只串行化带版本写**（`save(instance, expectedVersion)`）的"读-校验-写"临界区；空文件，可随目录一起备份/清理 |
+
+运维要知道的四条：
+
+- **崩溃安全**：rename 前对临时文件 `getFD().sync()`（只 fsync 文件，不 fsync 目录，因此极端断电下 rename 本身可能回退，但绝不会留下内容未落盘的快照）。测试/批量导入想提速可以自己 `new JsonFileStateStore(dir, false)` 关掉（自动装配走默认 `true`）。
+- **跨进程**：咨询锁是 POSIX `FileLock` 语义 —— 只防别的**进程**，同一 JVM 内仍由 store 自身的方法串行。等锁最多 2000ms，超时抛 `IllegalStateException`（消息含实例 id 与锁文件路径）而不是无限挂住调用线程；NFS 等不支持咨询锁的挂载会一次性打 `store.fileLockUnsupported` WARN 后退化为进程内串行。
+- **文件名折叠**：`safeName` 把非 `[A-Za-z0-9._-]` 的字符换成 `_`，因此 `order/1` 与 `order_1` 会落到同一个文件。store 现在会校验快照里的 `instanceId` 与请求一致，不一致直接拒绝并抛 `IllegalArgumentException`（`Instance id collision ...`）而不是静默互相覆盖 —— **别用会被折叠的 id 前缀命名空间**。
+- **兼容与损坏**：读侧忽略未知字段（新版本写的快照可被旧版本读），但 `overall` / `nodeStatusMap` 的枚举名或 `version` 解析不了会抛 `CorruptedStateStoreException`；`listByStatus` 遇到坏文件跳过并打 `store.unreadableSnapshot` WARN，不会让整张列表失败。手工修快照时保持 JSON 结构不变即可。
+
+> 这个 store 的定位是**单机开发**。多 JVM 共用同一目录不等于集群正确性（咨询锁只保证单次写不交错，不保证"同一实例只有一个 owner"），生产集群请按 §8.1 换成带条件更新的实现。
 
 ---
 
@@ -566,9 +609,11 @@ public interface StateStore {
 **集群实现的契约**：
 
 1. 必须覆盖 `save(TaskInstance, long expectedVersion)`，使用 `UPDATE ... WHERE instance_id=? AND version=?` 形式的条件更新；
-2. 当 `WHERE version=?` 影响行数为 0 时，**抛 `OptimisticLockException`**（不要抛 `RuntimeException`）；
-3. 加载时把数据库的 `version` 列回写到 `TaskInstance.version` 和 `loadedVersion` 两个字段；
-4. 写入成功后，把新版本号回写到 `TaskInstance.version`。
+2. 当 `WHERE version=?` 影响行数为 0 时，**抛 `OptimisticLockException`**（不要抛 `RuntimeException`，框架会按类型分支处理它）；
+3. `expectedVersion` 是**上次成功落盘（或上次加载）的版本号**，即 `TaskInstance.loadedVersion()`，不是 `instance.version()` —— 后者已经含本次 `mutateAndCheckpoint` 里的 `touch()` 自增。落盘成功后框架自己把 `loadedVersion` 推进到 `version`；
+4. 写入成功后落盘的版本号就是 `instance.version()`（框架已自增，实现方**不要**再加一）；
+5. 加载时把持久化的 `version` 同时回写到 `TaskInstance.version` 与 `loadedVersion`（反序列化瞬间两者基线一致），用 `ti.setVersion(v); ti.setLoadedVersion(v);`；
+6. 快照里以 `__` 开头的 `nodeErrors` 键是框架保留键（见 §6 开头的表），必须原样存取，不能过滤或改写 —— 剪枝/取消/失败归因都靠它们跨 JVM 生效。
 
 **JDBC 参考实现骨架**：
 
@@ -584,7 +629,7 @@ public class JdbcStateStore implements StateStore {
             "UPDATE longtask_instance SET version=?, status=?, state=?, node_status=?, " +
             "node_attempts=?, node_errors=?, updated_at=? " +
             "WHERE instance_id=? AND version=?",
-            instance.version() + 1,                          // 框架已 touch()
+            instance.version(),                              // 框架已 touch()，不要再 +1
             instance.overall().name(),
             toJson(instance.state().snapshot()),
             toJson(instance.nodeStatusMap()),
@@ -594,6 +639,8 @@ public class JdbcStateStore implements StateStore {
             instance.instanceId(),
             expectedVersion);
         if (rows == 0) {
+            // rows==0 有两种：行不存在（仅 expectedVersion==0 的新实例合法，应 INSERT）
+            // 与版本不匹配（必须抛异常）。默认文件 store 就按这个语义实现。
             throw new OptimisticLockException(instance.instanceId(),
                     expectedVersion, currentVersion(instance.instanceId()));
         }
@@ -719,13 +766,15 @@ JVM-B 调 engine.submit(...) → 加载 (version=M > N) → 续跑.
 | `IllegalStateException`（YAML hash mismatch） | **同一 `version` 下 flow.yaml 内容变了**，导致 `submit`(重入) / `resume` / `retry` 的定义一致性校验失败 | 最易踩的坑：改了 YAML 拓扑就必须升 `version`。否则老实例无法续跑。按日志里的 `stored=/current=` 哈希回滚文件或升版本。 |
 | `CorruptedStateStoreException` | `JsonFileStateStore.load` 解析快照 JSON 失败（文件损坏，**不等于**实例不存在） | 修复/清理该 `.json`；不要用 `submit` 直接覆盖，先确认历史状态可否恢复。 |
 | `NodeNotFoundException` | flow.yaml 的 `type` 找不到对应 bean | 检查 `@Component("xxx")` 名与 YAML 一致。 |
-| `OptimisticLockException` | `StateStore.save(instance, v)` 版本冲突 | 重新 `load` 后再 `submit`；或派发到另一 JVM。 |
-| `TaskCancelledException` | 节点检测到 instance 已被 cancel | 节点可提前退出，避免浪费资源。 |
-| `IllegalArgumentException` | `resume`/`retry`/`status`/`cancel` 传入的 `instanceId` 在 store 中不存在；或 `retry` 的 `nodeIdOrType` 在图中无匹配 | 检查调用参数；实例可能已被 `delete`。 |
+| `OptimisticLockException` | `StateStore.save(instance, v)` 版本冲突。运行中检查点原样上抛；**整图收尾**检查点例外：它把冲突当作"重放版本基线再落盘"的信号，最多 5 次，用尽后才上抛（见 §10.2） | 重新 `load` 后再 `submit`；或派发到另一 JVM。 |
+| `TaskCancelledException` | 框架在节点边界感知到 `__cancel__` 时抛出，**不会**从 `submit`/`resume` 逃出（收尾路径已改为返回 FAILED 实例，见 §6.4）；业务节点内可主动抛它做让出 | 节点可提前退出，避免浪费资源；调用方无需按它分支。 |
+| `IllegalArgumentException` | `resume`/`retry`/`status`/`cancel` 传入的 `instanceId` 在 store 中不存在；`retry` 的 `nodeIdOrType` 在图中无匹配；或 `JsonFileStateStore` 检测到 `safeName` 折叠后的**文件名归属冲突**（见 §7.1） | 检查调用参数；实例可能已被 `delete`。文件名冲突请改用不会被折叠的 id。 |
 
-### 10.2 框架不自动重试 `OptimisticLockException`
+> 引擎入口（`submit` / `resume`）对上述 `RuntimeException` 与 `Error` **原样上抛**，不再统一裹一层 `RuntimeException`；只有受检异常（如节点内 `IOException` 逃出）才会被包成 `RuntimeException`。因此可以直接 `catch (OptimisticLockException e)` 这类按类型分支，不需要 `e.getCause()` 拆包。走 `submitAsync` 时异常挂在 `Future#get()` 抛的 `ExecutionException` 的 cause 上，用 `e.getCause()` 取回原类型。
 
-这是**业务侧的职责**，因为重试策略与消息层的语义相关：
+### 10.2 `OptimisticLockException` 的处置边界
+
+**框架不做节点级的冲突重试** —— 节点边界（RUNNING / SUCCESS / FAILED 检查点）遇到版本冲突一律原样上抛，由业务侧决定重试、重派发还是走死信：
 
 ```java
 try {
@@ -736,6 +785,10 @@ try {
     // 策略 3: 标记 stale, 走告警 / 死信
 }
 ```
+
+唯一例外是**整图收尾检查点**：此时已没有后续动作需要被拦住，丢掉终态会让实例永久停在中间态，所以它以 store 最新快照重放版本基线、最多重试 5 次（每次打一条 `graph.finalCheckpointConflict` WARN），并把并发方写入的 `__cancel__` 标记并回本地（整图 SUCCESS 时不采纳，实际执行结果优先）。5 次用尽仍原样上抛，**有界**，不会挂死调用线程。
+
+前提仍是 owner-only：重放基线意味着这次终态落盘覆盖并发写方的版本推进。同一实例被多个 JVM 并发执行时这不是"修复"而是"数据竞争"，请回到 §9.2 的派发约束。
 
 ---
 
@@ -761,14 +814,21 @@ logback / log4j2 配 `%X{instanceId}` / `%X{nodeId}` 即可在日志中自动带
 | `graph.success` | 整体 SUCCESS | instanceId, graphId |
 | `graph.failed` | 整体 FAILED | instanceId, graphId |
 | `graph.version_drift` | 同 MAJOR 但 MINOR/PATCH 不同 | instanceId, stored, current |
-| `graph.nodeFailure` | worker 内节点抛异常（含取消） | nodeId, cause |
+| `graph.nodeFailure` | worker 内节点抛任何 `Throwable`（业务异常 / 取消 / `Error`） | nodeId, cause |
 | `graph.runComplete` | 主循环退出 | instanceId, statuses（全节点状态摘要） |
 | `graph.branchPruned` | 条件边未激活导致节点被剪成 SKIPPED | instanceId, nodeId, unsatisfiedEdges（含期望值/实际值或"从未被写入"） |
 | `graph.submitRejected` | 节点线程池已关闭，无法派发 | instanceId, nodeId, cause |
 | `node.start` | RetryExecutor 每次尝试前 | nodeId, attempt, timeoutMs, maxAttempts |
 | `node.success` | 节点 SUCCESS | nodeId, attempt, durationMs |
 | `node.retry` | RetryableException 且还有重试次数 | nodeId, attempt, nextAttempt, backoffMs, cause |
-| `node.failed` | 重试耗尽 / 非重试异常 | nodeId, attempts, durationMs, stackHash, cause |
+| `node.failed` | 重试耗尽 / 非重试异常 / 节点抛 `Error` | nodeId, attempts, durationMs, stackHash, cause |
+| `node.failed.persist_error` | 失败落盘时 checkpoint 抛非取消异常（节点状态保持原样，由调度器决策） | nodeId, cause |
+| `graph.finalCheckpointConflict` | 整图收尾检查点撞乐观锁，重放基线后重试（见 §10.2） | instanceId, attempt, expectedVersion, actualVersion |
+| `scheduler.noSignal` | 协调线程 60s 未收到 worker 结束信号但仍有在途节点 | instanceId, inFlight |
+| `store.fileLockUnsupported` | sidecar 咨询锁不被文件系统支持，一次性 WARN 后退化为进程内串行 | dir, cause |
+| `store.atomicMoveUnsupported` | `ATOMIC_MOVE` 不被支持，一次性 WARN 后改用普通 rename（读者可能看到半写快照） | dir, cause |
+| `store.lockFileDeleteFailed` | `delete` 时 sidecar `.lock` 残留，清理失败 | instanceId, msg |
+| `store.unreadableSnapshot` | `listByStatus` 跳过无法解析的快照文件 | file, cause |
 
 ### 11.2 自定义 logger 名
 

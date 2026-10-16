@@ -35,7 +35,10 @@ public interface StateStore {
      * 集群场景下的实现应使用条件更新, 冲突时抛 {@link OptimisticLockException}.
      *
      * @param instance        要保存的实例
-     * @param expectedVersion 期望的乐观锁版本, 应等于 {@code instance.version()}
+     * @param expectedVersion 期望的乐观锁版本, 等于调用方上次成功落盘/加载时的版本,
+     *                        即 {@code instance.loadedVersion()}。注意它通常小于
+     *                        {@code instance.version()}: 后者已包含本次修改的 {@code touch()} 自增,
+     *                        正是要写入的新版本。
      * @throws OptimisticLockException 当持久化侧版本与 {@code expectedVersion} 不一致
      */
     default void save(TaskInstance instance, long expectedVersion) {

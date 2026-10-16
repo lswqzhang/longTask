@@ -4,6 +4,7 @@ import com.lswq.longtask.api.exception.IncompatibleGraphVersionException;
 import com.lswq.longtask.api.model.GraphEdge;
 import com.lswq.longtask.api.model.GraphNode;
 import com.lswq.longtask.api.model.NodeStatus;
+import com.lswq.longtask.api.model.ReservedKeys;
 import com.lswq.longtask.api.model.State;
 import com.lswq.longtask.api.model.StateGraph;
 import com.lswq.longtask.api.model.TaskInstance;
@@ -27,6 +28,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 /**
  * DAG 拓扑调度器:
@@ -74,7 +76,7 @@ public final class DagScheduler {
     public TaskInstance run(TaskInstance instance, StateGraph graph) throws Exception {
         CancellationRegistry.register(instance.instanceId(), () -> {
             TaskInstance current = store.load(instance.instanceId()).orElse(null);
-            return current != null && "cancelled by user".equals(current.errorOf("__cancel__"));
+            return current != null && ReservedKeys.CANCELLED_BY_USER.equals(current.errorOf(ReservedKeys.CANCEL));
         });
         try {
             return runManaged(instance, graph);
@@ -130,9 +132,11 @@ public final class DagScheduler {
                                 markInactiveBranches(instance, graph);
                                 pushReady(instance, graph, ready, scheduled);
                             }
-                        } catch (Exception e) {
+                        } catch (Throwable t) {
+                            // 接 Throwable 而非 Exception: Error 若从 lambda 逃逸会被 ExecutorService
+                            // 的 Future 吞掉, 协调线程永远收不到失败信号, 只能靠 noSignal 超时兜底.
                             failed.set(true);
-                            log.error("graph.nodeFailure nodeId={} cause={}", node.id(), e.getMessage());
+                            log.error("graph.nodeFailure nodeId={} cause={}", node.id(), t.toString());
                         } finally {
                             inFlight.decrementAndGet();
                             workerDone.offer(DONE_SIGNAL);
@@ -161,7 +165,7 @@ public final class DagScheduler {
             overall = NodeStatus.FAILED;
         }
         instance.setOverall(overall);
-        persist(instance);
+        persistFinal(instance);
 
         if (overall == NodeStatus.SUCCESS) {
             log.info("graph.success instanceId={} graphId={}", instance.instanceId(), graph.id());
@@ -202,12 +206,23 @@ public final class DagScheduler {
         }
     }
 
-    /** 将上次进程遗留的 RUNNING 节点安全恢复为 PENDING. */
+    /**
+     * 把上次进程遗留的未完成状态恢复为可续跑: RUNNING -&gt; PENDING, 以及因上游失败被兜底
+     * 置 SKIPPED 的节点 (带 {@link ReservedKeys#SKIPPED_BY_FAILURE} 标记) -&gt; PENDING.
+     * 条件边剪枝产生的 SKIPPED 不带标记, 保持原样, 否则 resume 会把本该跳过的分支重新拉起.
+     */
     public void recoverInterrupted(TaskInstance instance) {
         boolean changed = false;
         for (Map.Entry<String, NodeStatus> entry : instance.nodeStatusMap().entrySet()) {
+            String nodeId = entry.getKey();
             if (entry.getValue() == NodeStatus.RUNNING) {
-                instance.setNodeStatus(entry.getKey(), NodeStatus.PENDING);
+                instance.setNodeStatus(nodeId, NodeStatus.PENDING);
+                changed = true;
+            } else if (entry.getValue() == NodeStatus.SKIPPED
+                    && ReservedKeys.isSkippedByFailure(instance.errorOf(nodeId))) {
+                instance.setNodeStatus(nodeId, NodeStatus.PENDING);
+                instance.setError(nodeId, null);
+                instance.setAttempts(nodeId, 0);
                 changed = true;
             }
         }
@@ -306,16 +321,57 @@ public final class DagScheduler {
     }
 
     private void markUnreachedAsSkipped(TaskInstance instance, StateGraph graph) {
+        String triggers = graph.nodes().values().stream()
+                .filter(n -> instance.statusOf(n.id()) == NodeStatus.FAILED)
+                .map(GraphNode::id)
+                .collect(Collectors.joining(","));
         for (GraphNode node : graph.nodes().values()) {
             NodeStatus st = instance.statusOf(node.id());
             if (st == NodeStatus.PENDING || st == NodeStatus.RUNNING) {
+                // 带溯源标记的 SKIPPED 表示"从未真正执行", resume 时可复位重跑;
+                // 条件边剪枝走 markInactiveBranches, 不写此标记, 剪枝结果被保留.
+                // triggers 必须在把任何节点置 SKIPPED 之前算好 (见循环外), 否则归因会漏掉后续被翻转的失败节点.
+                // 这里不夹 persist: 两个 setter 各自 touch, 终态统一由 persistFinal 落一次盘.
                 instance.setNodeStatus(node.id(), NodeStatus.SKIPPED);
+                instance.setError(node.id(), ReservedKeys.skippedByFailure(triggers));
             }
         }
     }
 
     private void persist(TaskInstance instance) {
         instance.mutateAndCheckpoint(() -> { }, () -> persistCheckpoint(instance));
+    }
+
+    /**
+     * 终态检查点. 与节点边界的 {@link #persistCheckpoint} 不同: 此处已没有"需要被取消拦住的后续动作",
+     * 抛出乐观锁冲突只会让终态永远落不了盘 (节点停在 RUNNING), 并把软取消变成 submit 的裸异常.
+     * 因此冲突时以 store 最新快照重放版本基线后重试, 并把取消标记带回本地实例.
+     * 重放基线意味着本终态覆盖并发写方的版本推进 —— 与运行中检查点一致, 前提是同一实例仅由 owner JVM 调度.
+     */
+    private void persistFinal(TaskInstance instance) {
+        com.lswq.longtask.api.exception.OptimisticLockException lastConflict = null;
+        for (int attempt = 1; attempt <= 5; attempt++) {
+            try {
+                store.save(instance, instance.loadedVersion());
+                instance.setLoadedVersion(instance.version());
+                return;
+            } catch (com.lswq.longtask.api.exception.OptimisticLockException e) {
+                lastConflict = e;
+                TaskInstance latest = store.load(instance.instanceId()).orElse(null);
+                if (latest == null) {
+                    throw e;
+                }
+                // 整图已跑完 (SUCCESS) 时不采纳取消标记: 实际执行结果优先于取消意图.
+                if (instance.overall() != NodeStatus.SUCCESS
+                        && ReservedKeys.CANCELLED_BY_USER.equals(latest.errorOf(ReservedKeys.CANCEL))) {
+                    instance.setError(ReservedKeys.CANCEL, ReservedKeys.CANCELLED_BY_USER);
+                }
+                log.warn("graph.finalCheckpointConflict instanceId={} attempt={} expectedVersion={} actualVersion={}",
+                        instance.instanceId(), attempt, e.expectedVersion(), e.actualVersion());
+                instance.setLoadedVersion(latest.version());
+            }
+        }
+        throw lastConflict;
     }
 
     /**
@@ -344,7 +400,7 @@ public final class DagScheduler {
             com.lswq.longtask.api.model.TaskInstance latest =
                     store.load(instanceId).orElse(null);
             return latest != null
-                    && "cancelled by user".equals(latest.errorOf("__cancel__"));
+                    && ReservedKeys.CANCELLED_BY_USER.equals(latest.errorOf(ReservedKeys.CANCEL));
         } catch (RuntimeException ignored) {
             return false;
         }
