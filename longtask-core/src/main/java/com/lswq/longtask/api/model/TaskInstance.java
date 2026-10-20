@@ -36,6 +36,13 @@ public final class TaskInstance {
      * 每次 {@code persist()} 成功后由框架写回 {@code version()}.
      */
     private long loadedVersion = 0L;
+    /**
+     * owner 认领令牌 (H2). 每次 {@code DagScheduler.run} 进入调度前生成一个 per-run 随机值并
+     * 随 {@code overall=RUNNING} 检查点一起落盘; 收尾落盘前用它验证"版本被推进"是取消争抢
+     * (可重放) 还是认领被夺走 (必须弃写), 防止失主 JVM 把新 owner 的进度覆写成 FAILED/SKIPPED.
+     * 旧快照无此字段时为 {@code null}, 收尾检查按"无法判定"降级为既有的重放行为.
+     */
+    private String ownerToken;
 
     public TaskInstance() {}
 
@@ -123,6 +130,12 @@ public final class TaskInstance {
      * 不触发 {@link #touch()}.
      */
     public void setLoadedVersion(long v) { this.loadedVersion = v; }
+
+    /** owner 认领令牌, 详见 {@link #ownerToken} 字段说明. */
+    public String ownerToken() { return ownerToken; }
+
+    /** 认领/接管时写入本轮调度的 owner 令牌. */
+    public synchronized void setOwnerToken(String v) { this.ownerToken = v; touch(); }
 
     /**
      * 标记实例被修改: 同时刷新 {@link #updatedAt} 与自增 {@link #version}.

@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -42,11 +43,14 @@ import java.util.stream.Collectors;
  *
  * <h2>集群 / per-JVM 约束</h2>
  *
- * 本类是 per-JVM 调度器, 假定调用方对传入的 {@link TaskInstance} 持有独占所有权.
- * 跨 JVM 之间不通过本类协调; 业务侧应通过共享 {@link StateStore} (带乐观锁) 与
- * 消息队列 / 任务派发层确保每个实例在同一时间仅由一个 JVM 持有. 框架在
- * {@link #persist(TaskInstance)} 处调用 {@link StateStore#save(TaskInstance, long)},
- * 若持久化层检测到版本冲突将抛 {@link com.lswq.longtask.api.exception.OptimisticLockException},
+ * 本类是 per-JVM 调度器. 每次 {@link #run} 开工前以随机 ownerToken 做一次"认领"(claim):
+ * 带版本写入 overall=RUNNING + 本 token, 冲突即拒绝派发任何节点; 终态落盘撞锁时回查
+ * 最新快照, 若 holder 是别人的 token 说明已被 takeover, 放弃终态写并抛
+ * {@link com.lswq.longtask.api.exception.OptimisticLockException} (graph.finalClaimLost),
+ * 不会覆盖接管者的进度. 跨 JVM 之间不通过本类协调; 业务侧仍应通过共享 {@link StateStore}
+ * (带真实版本校验, 见 {@link StateStore#supportsVersionedSave()}) 与消息队列 / 任务派发层
+ * 确保每个实例在同一时间仅由一个 JVM 主动调度. 运行中的节点边界检查点若持久化层检测到
+ * 版本冲突将抛 {@link com.lswq.longtask.api.exception.OptimisticLockException},
  * 本类不捕获, 直接向上传播.
  */
 public final class DagScheduler {
@@ -55,6 +59,9 @@ public final class DagScheduler {
 
     /** worker 结束时投给协调线程的信号体, 内容无意义, 只用于唤醒. */
     private static final Object DONE_SIGNAL = new Object();
+
+    /** store 无版本校验时的一次性 WARN 标记: 认领防御失效必须可见, 但不能刷屏. */
+    private static final AtomicBoolean VERSIONLESS_WARNED = new AtomicBoolean(false);
 
     private final StateStore store;
     private final NodeRegistry registry;
@@ -77,23 +84,24 @@ public final class DagScheduler {
      * 执行整张图(阻塞). 整图 SUCCESS 或 FAILED 时返回最终 TaskInstance.
      */
     public TaskInstance run(TaskInstance instance, StateGraph graph) throws Exception {
+        // per-run 认领令牌: 同 JVM 两个调度器、跨 JVM 接管, 都以此区分"谁还拥有落盘权".
+        String claimToken = UUID.randomUUID().toString();
         CancellationRegistry.register(instance.instanceId(), () -> {
             TaskInstance current = store.load(instance.instanceId()).orElse(null);
             return current != null && ReservedKeys.CANCELLED_BY_USER.equals(current.errorOf(ReservedKeys.CANCEL));
         });
         try {
-            return runManaged(instance, graph);
+            return runManaged(instance, graph, claimToken);
         } finally {
             CancellationRegistry.clear(instance.instanceId());
         }
     }
 
-    private TaskInstance runManaged(TaskInstance instance, StateGraph graph) throws Exception {
+    private TaskInstance runManaged(TaskInstance instance, StateGraph graph, String claimToken) throws Exception {
         log.info("graph.start instanceId={} graphId={} graphVersion={} nodes={} parallelism={}",
                 instance.instanceId(), graph.id(), graph.version(), graph.nodes().size(), parallelism);
 
-        instance.setOverall(NodeStatus.RUNNING);
-        persist(instance);
+        claimOwner(instance, claimToken);
 
         AtomicBoolean failed = new AtomicBoolean(false);
         ConcurrentLinkedQueue<GraphNode> ready = new ConcurrentLinkedQueue<>();
@@ -168,7 +176,7 @@ public final class DagScheduler {
             overall = NodeStatus.FAILED;
         }
         instance.setOverall(overall);
-        persistFinal(instance);
+        persistFinal(instance, claimToken);
 
         if (overall == NodeStatus.SUCCESS) {
             log.info("graph.success instanceId={} graphId={}", instance.instanceId(), graph.id());
@@ -186,6 +194,35 @@ public final class DagScheduler {
                                    BlockingQueue<Object> signals) throws InterruptedException {
         if (signals.poll(60, TimeUnit.SECONDS) == null && inFlight.get() > 0) {
             log.warn("scheduler.noSignal instanceId={} inFlight={}", instance.instanceId(), inFlight.get());
+        }
+    }
+
+    /**
+     * owner 认领 (H2): 派发任何节点之前, 把 per-run 令牌与 {@code overall=RUNNING} 一起
+     * 做带版本写. 两个调度器 (同 JVM 双 engine 或跨 JVM) 抢同一实例时, 后到者在 store 上
+     * 版本已推进 → 此处即抛 {@link com.lswq.longtask.api.exception.OptimisticLockException}
+     * 中止, 零节点派发、零状态覆写; 崩溃接管则天然通过 (无人推进版本).
+     * 冲突时先查取消标记: 被取消的实例不该再以 OLE 面目出现, 沿用 {@code TaskCancelledException}.
+     */
+    private void claimOwner(TaskInstance instance, String claimToken) {
+        instance.setOwnerToken(claimToken);
+        instance.setOverall(NodeStatus.RUNNING);
+        try {
+            store.save(instance, instance.loadedVersion());
+            instance.setLoadedVersion(instance.version());
+        } catch (com.lswq.longtask.api.exception.OptimisticLockException e) {
+            TaskInstance latest = store.load(instance.instanceId()).orElse(null);
+            if (latest != null && ReservedKeys.CANCELLED_BY_USER.equals(latest.errorOf(ReservedKeys.CANCEL))) {
+                throw new com.lswq.longtask.api.exception.TaskCancelledException(instance.instanceId(), "*");
+            }
+            log.warn("graph.claimConflict instanceId={} expectedVersion={} actualVersion={} "
+                            + "-- another writer holds this instance; refusing to dispatch any node",
+                    instance.instanceId(), e.expectedVersion(), e.actualVersion());
+            throw e;
+        }
+        if (!store.supportsVersionedSave() && VERSIONLESS_WARNED.compareAndSet(false, true)) {
+            log.warn("graph.versionlessStore -- StateStore 未实现带版本写 (save(instance, v) 走默认转发): "
+                    + "owner 认领与取消传播的乐观锁防御全部失效, 集群/多 engine 场景必须由业务侧保证单 JVM 拥有");
         }
     }
 
@@ -350,8 +387,11 @@ public final class DagScheduler {
      * 抛出乐观锁冲突只会让终态永远落不了盘 (节点停在 RUNNING), 并把软取消变成 submit 的裸异常.
      * 因此冲突时以 store 最新快照重放版本基线后重试, 并把取消标记带回本地实例.
      * 重放基线意味着本终态覆盖并发写方的版本推进 —— 与运行中检查点一致, 前提是同一实例仅由 owner JVM 调度.
+     * H2: 该前提现在可验证 —— 每次 run 以随机 ownerToken 认领实例 (见 {@link #claimOwner}),
+     * 冲突快照里 holder 是别人的 token 时说明所有权已被 takeover, 终态写入必须放弃并原样抛出,
+     * 否则会把接管者正在跑的进度覆盖成上一任的过期终态.
      */
-    private void persistFinal(TaskInstance instance) {
+    private void persistFinal(TaskInstance instance, String claimToken) {
         com.lswq.longtask.api.exception.OptimisticLockException lastConflict = null;
         for (int attempt = 1; attempt <= 5; attempt++) {
             try {
@@ -362,6 +402,13 @@ public final class DagScheduler {
                 lastConflict = e;
                 TaskInstance latest = store.load(instance.instanceId()).orElse(null);
                 if (latest == null) {
+                    throw e;
+                }
+                String holder = latest.ownerToken();
+                if (holder != null && !holder.equals(claimToken)) {
+                    log.warn("graph.finalClaimLost instanceId={} expectedVersion={} actualVersion={} "
+                                    + "-- ownership taken by another scheduler; abandoning terminal write",
+                            instance.instanceId(), e.expectedVersion(), e.actualVersion());
                     throw e;
                 }
                 // 整图已跑完 (SUCCESS) 时不采纳取消标记: 实际执行结果优先于取消意图.

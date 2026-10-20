@@ -26,6 +26,16 @@ import java.util.concurrent.Future;
  * 一个 {@link TaskInstance} 从开始到结束由同一 JVM 负责; 不同 JVM 之间不会协调
  * 同一个实例. 业务侧必须保证同一时间只有一个 JVM 调用本接口.
  *
+ * <h3>框架侧的 owner 认领 (防御, 非替代)</h3>
+ *
+ * 框架在每次 run 开工前用随机 ownerToken 对实例做一次带版本的认领写: 版本已被他人推进
+ * 则拒绝派发任何节点 (抛 {@link com.lswq.longtask.api.exception.OptimisticLockException});
+ * 终态落盘撞锁且最新快照 holder 是他人 token 时放弃终态写, 不覆盖接管者进度.
+ * 该防御把"双 JVM 同时调度同一实例"从静默互相覆盖变成响亮失败, 但派发正确性仍归业务侧;
+ * StateStore 若未实现真实版本校验
+ * ({@link com.lswq.longtask.api.spi.StateStore#supportsVersionedSave()} 返回 false),
+ * 防御整体失效, 框架只打一次性 WARN.
+ *
  * <h3>{@link #submit(String, String, State)} 的可重入性</h3>
  *
  * {@code submit} 是幂等可重入入口: 同一 instance 多次提交效果为

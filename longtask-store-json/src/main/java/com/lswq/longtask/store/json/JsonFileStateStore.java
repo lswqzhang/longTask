@@ -127,6 +127,11 @@ public class JsonFileStateStore implements StateStore {
         saveChecked(instance, expectedVersion);
     }
 
+    @Override
+    public boolean supportsVersionedSave() {
+        return true;
+    }
+
     /** 带版本写的临界区: 先做归属与版本校验, 再落盘. */
     private void saveChecked(TaskInstance instance, long expectedVersion) {
         Path target = rootDir.resolve(safeName(instance.instanceId()) + ".json");
@@ -323,6 +328,8 @@ public class JsonFileStateStore implements StateStore {
         public Instant updatedAt;
         /** 乐观锁版本号. 旧版文件无此字段时 Jackson 反序列化为 0L, 与新建实例对齐. */
         public long version;
+        /** owner 认领令牌 (H2). 旧版文件无此字段 → null, 收尾检查按"无法判定"降级为既有重放. */
+        public String ownerToken;
 
         public static Snapshot of(TaskInstance ti) {
             Snapshot s = new Snapshot();
@@ -342,6 +349,7 @@ public class JsonFileStateStore implements StateStore {
             s.createdAt = ti.createdAt();
             s.updatedAt = ti.updatedAt();
             s.version = ti.version();
+            s.ownerToken = ti.ownerToken();
             return s;
         }
 
@@ -358,6 +366,8 @@ public class JsonFileStateStore implements StateStore {
             if (overall != null) ti.setOverall(NodeStatus.valueOf(overall));
             ti.setCreatedAt(createdAt);
             ti.setUpdatedAt(updatedAt);
+            // setOwnerToken 会 touch (自增 version), 必须放在版本对齐之前, 与上面一串 setter 同规则.
+            ti.setOwnerToken(ownerToken);
             // 恢复持久化版本号, 并把 loadedVersion 与 version 对齐 (反序列化瞬间的基线).
             ti.setVersion(version);
             ti.setLoadedVersion(version);

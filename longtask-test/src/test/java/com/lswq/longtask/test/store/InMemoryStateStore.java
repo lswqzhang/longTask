@@ -53,6 +53,11 @@ public class InMemoryStateStore implements StateStore {
     }
 
     @Override
+    public boolean supportsVersionedSave() {
+        return true;
+    }
+
+    @Override
     public Optional<TaskInstance> load(String instanceId) {
         return Optional.ofNullable(map.get(instanceId)).map(InMemoryStateStore::copy);
     }
@@ -98,6 +103,8 @@ public class InMemoryStateStore implements StateStore {
         dst.setOverall(src.overall());
         dst.setCreatedAt(src.createdAt());
         dst.setUpdatedAt(src.updatedAt());
+        // ownerToken 走 setter (touch 自增), 必须在 setVersion 覆盖之前写入.
+        dst.setOwnerToken(src.ownerToken());
         dst.setVersion(src.version());
         // loadedVersion 是"读侧游标", 不随快照传播: 反序列化瞬间一律对齐到已落盘的 version,
         // 与 JsonFileStateStore.Snapshot.toInstance() 的做法一致. 直接拷旧值会让每次 load 的

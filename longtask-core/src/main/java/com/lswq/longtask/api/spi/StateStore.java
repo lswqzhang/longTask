@@ -34,6 +34,10 @@ public interface StateStore {
      * 带版本校验的持久化. 默认实现转发到 {@link #save(TaskInstance)} (无乐观锁);
      * 集群场景下的实现应使用条件更新, 冲突时抛 {@link OptimisticLockException}.
      *
+     * <p>注意: 只实现本默认转发的 store 会让框架的 owner 认领 (H2) 与取消传播失效 ——
+     * 并发调度同一实例时无人被拒绝, 状态互相覆盖. 实现方必须覆盖本方法并如实
+     * {@link #supportsVersionedSave()}.</p>
+     *
      * @param instance        要保存的实例
      * @param expectedVersion 期望的乐观锁版本, 等于调用方上次成功落盘/加载时的版本,
      *                        即 {@code instance.loadedVersion()}。注意它通常小于
@@ -43,6 +47,15 @@ public interface StateStore {
      */
     default void save(TaskInstance instance, long expectedVersion) {
         save(instance);
+    }
+
+    /**
+     * 本实现是否真正执行 {@link #save(TaskInstance, long)} 的版本校验.
+     * 框架在 owner 认领时据此输出一次性 WARN (认领防御失效必须可见);
+     * 依赖默认转发 {@code save(instance, v)} 的实现保持 {@code false}.
+     */
+    default boolean supportsVersionedSave() {
+        return false;
     }
 
     /** 按 id 加载, 不存在返回 Optional.empty(). */
