@@ -2,12 +2,14 @@ package com.lswq.longtask.api.model;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * DAG 流程定义.
+ * DAG 流程定义. 构造后不可变; 邻接索引 (M3) 首次使用时惰性建立, 之后 {@code edge/upstreamOf/downstreamOf}
+ * 均为 O(度数) —— 调度循环每轮都全量重扫边表, 没有索引时整轮是 O(V·E²)。
  */
 public final class StateGraph {
 
@@ -17,6 +19,8 @@ public final class StateGraph {
     private final String entry;
     private final Map<String, GraphNode> nodes;
     private final List<GraphEdge> edges;
+
+    private volatile Adjacency adjacency;
 
     public StateGraph(String id, SemVer version, String name, String entry,
                       Map<String, GraphNode> nodes, List<GraphEdge> edges) {
@@ -72,42 +76,56 @@ public final class StateGraph {
     /** 节点 x 的下游邻居. */
     public List<String> downstreamOf(String nodeId) {
         List<String> down = new ArrayList<>();
-        for (GraphEdge e : edges) if (e.from().equals(nodeId)) down.add(e.to());
+        for (GraphEdge e : adjacency().outgoing(nodeId)) down.add(e.to());
         return down;
     }
 
+    /** (from,to) 边的条件定义; 重复边 (L1 已知问题) 取首条, 与历史线性扫描行为一致. */
     public GraphEdge edge(String from, String to) {
-        for (GraphEdge e : edges) {
-            if (e.from().equals(from) && e.to().equals(to)) return e;
-        }
-        throw new IllegalArgumentException("Edge not found: " + from + " -> " + to);
+        GraphEdge e = adjacency().edge(from, to);
+        if (e == null) throw new IllegalArgumentException("Edge not found: " + from + " -> " + to);
+        return e;
     }
 
-    /** 节点 x 的上游依赖. */
+    /** 节点 x 的上游依赖 (按边表顺序, 重复边各计一次). */
     public List<String> upstreamOf(String nodeId) {
         List<String> up = new ArrayList<>();
-        for (GraphEdge e : edges) if (e.to().equals(nodeId)) up.add(e.from());
+        for (GraphEdge e : adjacency().incoming(nodeId)) up.add(e.from());
         return up;
     }
 
-    /**
-     * 图中是否存在从 {@code from} 到 {@code to} 的可达路径 (不含自身环).
-     * 用于 DagScheduler 识别替代上游: 当节点 N 同时存在 {@code upstream -> N} 与
-     * {@code other -> N} 两条活跃边, 且从 other 可达 upstream 时, upstream 不阻塞 N.
-     */
-    public boolean isReachable(String from, String to) {
-        if (from.equals(to)) return true;
-        java.util.Deque<String> stack = new java.util.ArrayDeque<>();
-        java.util.Set<String> visited = new java.util.HashSet<>();
-        stack.push(from);
-        while (!stack.isEmpty()) {
-            String cur = stack.pop();
-            if (cur.equals(to)) return true;
-            if (!visited.add(cur)) continue;
+    /** 惰性邻接索引. 图不可变, 允许竞态下重复构建 (结果等价), volatile 安全发布. */
+    private Adjacency adjacency() {
+        Adjacency a = adjacency;
+        if (a == null) {
+            Map<String, List<GraphEdge>> out = new HashMap<>();
+            Map<String, List<GraphEdge>> in = new HashMap<>();
+            Map<String, GraphEdge> byPair = new HashMap<>();
             for (GraphEdge e : edges) {
-                if (e.from().equals(cur)) stack.push(e.to());
+                out.computeIfAbsent(e.from(), k -> new ArrayList<>()).add(e);
+                in.computeIfAbsent(e.to(), k -> new ArrayList<>()).add(e);
+                byPair.putIfAbsent(e.from() + '\u0000' + e.to(), e);
             }
+            a = new Adjacency(Map.copyOf(out), Map.copyOf(in), Map.copyOf(byPair));
+            adjacency = a;
         }
-        return false;
+        return a;
+    }
+
+    /** 邻接索引快照: 出边表 / 入边表 / (from,to)->边. 全部不可变. */
+    private record Adjacency(Map<String, List<GraphEdge>> outgoing,
+                             Map<String, List<GraphEdge>> incoming,
+                             Map<String, GraphEdge> byPair) {
+        List<GraphEdge> outgoing(String nodeId) {
+            return outgoing.getOrDefault(nodeId, List.of());
+        }
+
+        List<GraphEdge> incoming(String nodeId) {
+            return incoming.getOrDefault(nodeId, List.of());
+        }
+
+        GraphEdge edge(String from, String to) {
+            return byPair.get(from + '\u0000' + to);
+        }
     }
 }

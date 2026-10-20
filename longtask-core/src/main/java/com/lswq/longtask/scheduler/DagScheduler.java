@@ -33,7 +33,9 @@ import java.util.stream.Collectors;
 
 /**
  * DAG 拓扑调度器:
- * - 维护一个就绪队列, 节点所有上游 SUCCESS 时入队
+ * - 维护一个就绪队列: 节点的全部**活跃**上游边都落定时入队 —— 上游要么 SUCCESS,
+ *   要么已被条件剪枝 (SKIPPED 且无失败标记, 即"该分支无人再走"), 且至少一个活跃上游 SUCCESS
+ *   (水流确实到达过); 死分支的纯下游由 markInactiveBranches 级联剪枝, 不留永久 PENDING (M3)
  * - 线程池并发执行, 按空闲槽位持续派发(流水线化, 不等整批); 节点结束立刻 persist
  * - 任一节点 FAILED 时整图 FAILED(后续未跑节点置 SKIPPED)
  * - resume 时跳过 SUCCESS 节点, 续跑 PENDING、遗留 RUNNING 与带失败溯源标记的 SKIPPED;
@@ -450,72 +452,89 @@ public final class DagScheduler {
                 continue;
             }
             List<String> upstreams = graph.upstreamOf(node.id());
-            boolean hasActiveUpstream = false;
-            boolean ready = true;
+            boolean arrived = false;
+            boolean blocked = false;
             for (String up : upstreams) {
                 GraphEdge edge = graph.edge(up, node.id());
                 if (!edge.isActive(snapshot)) continue;
-                // 当存在另一条 *活跃* 上游边 V -> N, 且 V 在图中能到达 U 时, U 是可选的
-                // "替代路径" 场景: 例如 finalizeSlide 同时存在 compareVisualQuality->finalizeSlide
-                // (条件 PASS) 与 degrade->finalizeSlide (无条件), 当 compareVisualQuality 已
-                // SUCCESS 而 degrade 仍是 PENDING 时, 我们仍允许 finalizeSlide 触发.
-                boolean alternative = isAlternativeUpstream(graph, node.id(), up, snapshot);
-                hasActiveUpstream = true;
-                if (!alternative && instance.statusOf(up) != NodeStatus.SUCCESS) {
-                    ready = false;
-                    break;
+                NodeStatus us = instance.statusOf(up);
+                if (us == NodeStatus.SUCCESS) {
+                    arrived = true;
+                    continue;
                 }
+                // M3: 已被条件剪枝的上游 (SKIPPED 且无失败标记) 意味着"该分支不会有人走了",
+                // 不再阻塞汇聚节点 —— 剪枝本身就是落定, 无须再靠结构可达性启发式去猜替代路径。
+                // 带 __skipped_by_failure__ 标记的 SKIPPED 不豁免: 那是失败兜底, 语义是"欠执行"。
+                if (us == NodeStatus.SKIPPED && !ReservedKeys.isSkippedByFailure(instance.errorOf(up))) {
+                    continue;
+                }
+                blocked = true;
+                break;
             }
-            if ((upstreams.isEmpty() || hasActiveUpstream) && ready && scheduled.add(node.id())) {
+            // 有入边但没有任何活跃边: 不点火, 交给 markInactiveBranches 剪枝 (含级联);
+            // 活跃边全在但一条都没走完 (尚无 SUCCESS 上游): 同样等待, 不许空转点火。
+            boolean ready = !blocked && (upstreams.isEmpty() || arrived);
+            if (ready && scheduled.add(node.id())) {
                 queue.offer(node);
             }
         }
     }
 
     /**
-     * 当 {@code upstream} 与节点 {@code nodeId} 的边在当前快照下激活, 且存在另一个上游
-     * {@code other} 同样有指向 {@code nodeId} 的活跃边, 并且图中存在从 {@code other} 到
-     * {@code upstream} 的可达路径时, 返回 true (代表 upstream 是替代路径, 不阻塞下游).
+     * 条件边剪枝 (含 M3 级联): 把"永远不会有点火机会"的 PENDING 节点置 SKIPPED (无失败标记).
+     * 两类判据, 均要求全部上游已落定:
+     * 1. 存在不满足的条件边 (既有语义) —— 分支未被选中;
+     * 2. 级联: 没有任何活跃上游 SUCCESS (水流没到达), 且至少一条活跃边来自已剪枝上游
+     *    (分支源头已死) —— 死分支的下游同样死, 迭代到不动点以覆盖多级链.
+     * 缺了 2, 被剪上游的无条件下游会永远 PENDING → allReachedTerminal=false →
+     * 零节点 FAILED 的整图被判 FAILED (旧版靠 isAlternativeUpstream 启发式只救多上游汇聚,
+     * 单链与结构可达不成立的场景漏救且误放行, M3 修复记录见 CODE_REVIEW).
      */
-    private boolean isAlternativeUpstream(StateGraph graph, String nodeId, String upstream,
-                                         Map<String, Object> snapshot) {
-        List<String> upstreams = graph.upstreamOf(nodeId);
-        for (String other : upstreams) {
-            if (other.equals(upstream)) continue;
-            GraphEdge otherEdge = graph.edge(other, nodeId);
-            if (!otherEdge.isActive(snapshot)) continue;
-            if (graph.isReachable(other, upstream)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private void markInactiveBranches(TaskInstance instance, StateGraph graph) {
         Map<String, Object> snapshot = instance.state().snapshot();
-        for (GraphNode node : graph.nodes().values()) {
-            if (instance.statusOf(node.id()) != NodeStatus.PENDING) continue;
-            // 仅当所有上游边都在 *终态* (SUCCESS/FAILED/SKIPPED) 且有边不活跃时才把本节点
-            // 标为 SKIPPED. 上游仍是 PENDING/RUNNING 的边应等到其落定后再判断, 避免在
-            // 条件路由场景下过早剪枝(上游还没来得及把决策键写进 State).
-            boolean allTerminal = true;
-            List<String> unsatisfiedEdges = new ArrayList<>();
-            for (String up : graph.upstreamOf(node.id())) {
-                NodeStatus ups = instance.statusOf(up);
-                if (ups != NodeStatus.SUCCESS && ups != NodeStatus.FAILED && ups != NodeStatus.SKIPPED) {
-                    allTerminal = false;
-                    break;
+        boolean changed;
+        do {
+            changed = false;
+            for (GraphNode node : graph.nodes().values()) {
+                if (instance.statusOf(node.id()) != NodeStatus.PENDING) continue;
+                // 上游仍是 PENDING/RUNNING 的边应等到其落定后再判断, 避免在
+                // 条件路由场景下过早剪枝(上游还没来得及把决策键写进 State). 级联同理:
+                // 剪一个, 下一轮就能判它的下游, 直到不再变化.
+                boolean allTerminal = true;
+                boolean activeSuccess = false;
+                boolean activePrunedUpstream = false;
+                List<String> unsatisfiedEdges = new ArrayList<>();
+                for (String up : graph.upstreamOf(node.id())) {
+                    NodeStatus ups = instance.statusOf(up);
+                    if (ups != NodeStatus.SUCCESS && ups != NodeStatus.FAILED && ups != NodeStatus.SKIPPED) {
+                        allTerminal = false;
+                        break;
+                    }
+                    String reason = graph.edge(up, node.id()).unsatisfiedReason(snapshot);
+                    if (reason != null) {
+                        unsatisfiedEdges.add(reason);
+                        continue;
+                    }
+                    if (ups == NodeStatus.SUCCESS) {
+                        activeSuccess = true;
+                    } else if (ups == NodeStatus.SKIPPED && !ReservedKeys.isSkippedByFailure(instance.errorOf(up))) {
+                        activePrunedUpstream = true;
+                    }
                 }
-                String reason = graph.edge(up, node.id()).unsatisfiedReason(snapshot);
-                if (reason != null) {
-                    unsatisfiedEdges.add(reason);
+                if (!allTerminal || activeSuccess) continue;
+                if (!unsatisfiedEdges.isEmpty()) {
+                    // 分支被剪掉是"静默少干活"的高发区: 把未激活的原因落到日志, 尤其是键从未被写入的情形.
+                    log.warn("graph.branchPruned instanceId={} nodeId={} unsatisfiedEdges={}",
+                            instance.instanceId(), node.id(), unsatisfiedEdges);
+                } else if (activePrunedUpstream) {
+                    log.warn("graph.branchPruned instanceId={} nodeId={} upstreamPruned=true -- "
+                                    + "死分支的下游级联剪枝, 无任何活跃上游成功可点火",
+                            instance.instanceId(), node.id());
+                } else {
+                    continue; // 活跃上游只剩 FAILED: 归因走 failed 标志与 markUnreachedAsSkipped, 不在此冒充剪枝
                 }
-            }
-            if (allTerminal && !unsatisfiedEdges.isEmpty()) {
-                // 分支被剪掉是"静默少干活"的高发区: 把未激活的原因落到日志, 尤其是键从未被写入的情形.
-                log.warn("graph.branchPruned instanceId={} nodeId={} unsatisfiedEdges={}",
-                        instance.instanceId(), node.id(), unsatisfiedEdges);
                 instance.setNodeStatus(node.id(), NodeStatus.SKIPPED);
+                changed = true;
                 try {
                     persist(instance);
                 } catch (RuntimeException persistError) {
@@ -525,7 +544,7 @@ public final class DagScheduler {
                             instance.instanceId(), node.id(), persistError.toString(), persistError);
                 }
             }
-        }
+        } while (changed);
     }
 
     private boolean allReachedTerminal(TaskInstance instance, StateGraph graph) {
