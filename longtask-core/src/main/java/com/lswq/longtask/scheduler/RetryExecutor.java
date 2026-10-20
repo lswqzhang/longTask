@@ -21,6 +21,8 @@ import java.util.HexFormat;
  * - 抛出 RetryableException(或子类)时按 RetryPolicy 退避重试
  * - 其他异常直接终态 FAILED, 不重试
  * - 框架内部打 SLF4J 日志: node.start / node.success / node.retry / node.failed
+ * - 检查点落盘失败(M2): 一律 ERROR 级可见, 不再静默 WARN;
+ *   节点体成功但检查点写不进 = 判 FAILED 并写明 persist 归因 (见 node.success.persist_error)
  *
  * <h2>集群 / per-JVM owner-only</h2>
  *
@@ -78,17 +80,38 @@ public final class RetryExecutor {
                 NodeExecutor exec = registry.get(node.type());
                 NodeResult result = exec.execute(sharedState, ctx);
                 long ms = (System.nanoTime() - t0) / 1_000_000L;
-                instance.mutateAndCheckpoint(() -> {
-                    if (result.stateUpdates() != null) {
-                        sharedState.putAll(result.stateUpdates());
-                    }
-                    instance.setError(nodeId, null);
-                    instance.setNodeStatus(nodeId, NodeStatus.SUCCESS);
-                }, checkpoint);
+                try {
+                    instance.mutateAndCheckpoint(() -> {
+                        if (result.stateUpdates() != null) {
+                            sharedState.putAll(result.stateUpdates());
+                        }
+                        instance.setError(nodeId, null);
+                        instance.setNodeStatus(nodeId, NodeStatus.SUCCESS);
+                    }, checkpoint);
+                } catch (TaskCancelledException cancelled) {
+                    // 检查点检出取消标记: 取消语义原样传播, 不做 persist 归因.
+                    throw cancelled;
+                } catch (RuntimeException persistError) {
+                    // M2: 节点体已成功, 但 SUCCESS 检查点落不下去 —— 写不进盘的成功无法对
+                    // resume 负责, 仍 fail-fast 判 FAILED, 但归因写清是 persist 失败而非业务失败.
+                    // 注意 stateUpdates 已进共享 State (mutation 先于落盘执行), 本节点 resume
+                    // 重跑会再 putAll 一遍 —— 业务必须幂等 (见 DESIGN「检查点失败语义」).
+                    log.error("node.success.persist_error instanceId={} nodeId={} attempt={} cause={} "
+                                    + "-- node succeeded but checkpoint not persisted; marking FAILED",
+                            instance.instanceId(), nodeId, currentAttempt, persistError.toString(), persistError);
+                    markFailed(instance, nodeId, currentAttempt, persistError, ms, checkpoint,
+                            "CheckpointPersistException: node succeeded but checkpoint persist failed: "
+                                    + persistError.getClass().getSimpleName() + ": " + persistError.getMessage());
+                    throw new CheckpointPersistFailure(persistError);
+                }
                 log.info("node.success nodeId={} attempt={} durationMs={}", nodeId, attempt, ms);
                 clearMdc();
                 return result;
             } catch (TaskCancelledException e) {
+                clearMdc();
+                throw e;
+            } catch (CheckpointPersistFailure e) {
+                // 成功路径已完成 FAILED 落盘归因, 这里只传播, 不得再进 markFailed 业务分支.
                 clearMdc();
                 throw e;
             } catch (RetryableException e) {
@@ -116,23 +139,48 @@ public final class RetryExecutor {
         throw new IllegalStateException("unreachable: retry loop exited without result");
     }
 
-    private void markFailed(TaskInstance instance, String nodeId, int attempt, Throwable e, long durationMs, Runnable checkpoint) {
+    private void markFailed(TaskInstance instance, String nodeId, int attempt, Throwable e,
+                            long durationMs, Runnable checkpoint) {
+        markFailed(instance, nodeId, attempt, e, durationMs, checkpoint,
+                e.getClass().getSimpleName() + ": " + e.getMessage());
+    }
+
+    /**
+     * @param errorText 写入 {@code nodeErrors[nodeId]} 的终态文案. 成功路径 (M2) 用它把
+     *                  "检查点落盘失败" 与业务失败区分开.
+     */
+    private void markFailed(TaskInstance instance, String nodeId, int attempt, Throwable e,
+                            long durationMs, Runnable checkpoint, String errorText) {
         String stackHash = shortHash(e);
         try {
             instance.mutateAndCheckpoint(() -> {
-                instance.setError(nodeId, e.getClass().getSimpleName() + ": " + e.getMessage());
+                instance.setError(nodeId, errorText);
                 instance.setNodeStatus(nodeId, NodeStatus.FAILED);
             }, checkpoint);
         } catch (com.lswq.longtask.api.exception.TaskCancelledException cancelled) {
             // 在 save() 检测到取消标记时, 不再覆盖节点失败状态, 直接传播取消.
             throw cancelled;
         } catch (RuntimeException persistError) {
-            // checkpoint 失败但非取消场景: 记录错误, 保留节点 RUNNING/PENDING 状态,
-            // 让上层 DagScheduler 决定后续动作.
-            log.warn("node.failed.persist_error nodeId={} cause={}", nodeId, persistError.getMessage());
+            // M2: mutation 在 checkpoint 抛出前已执行 —— 内存侧已是 FAILED, 只是没落到盘上.
+            // 终态依赖 DagScheduler.persistFinal 收尾统一落盘; 若那也失败, 磁盘会停在
+            // RUNNING/PENDING, resume 时 recoverInterrupted 复位重跑, error 文案只剩本日志可查,
+            // 所以必须 ERROR 级并带全上下文, 不能像旧版一样用 WARN 吞掉.
+            log.error("node.failed.persist_error instanceId={} nodeId={} attempt={} cause={} "
+                            + "-- FAILED kept in memory only; persistFinal is the last chance to land it",
+                    instance.instanceId(), nodeId, attempt, persistError.toString(), persistError);
         }
         log.error("node.failed nodeId={} attempts={} durationMs={} stackHash={} cause={}",
                 nodeId, attempt, durationMs, stackHash, e.getMessage(), e);
+    }
+
+    /**
+     * M2 内部包装: 节点体成功但检查点落盘失败. 仅用于让 runNode 的外层归因链把这条路径
+     * 与业务异常区分开 (不进 markFailed 业务分支), 不对外抛出到包外.
+     */
+    private static final class CheckpointPersistFailure extends RuntimeException {
+        CheckpointPersistFailure(Throwable cause) {
+            super(cause);
+        }
     }
 
     private static String shortHash(Throwable e) {

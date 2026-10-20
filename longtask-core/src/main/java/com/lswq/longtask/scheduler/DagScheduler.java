@@ -55,6 +55,9 @@ import java.util.stream.Collectors;
  * 确保每个实例在同一时间仅由一个 JVM 主动调度. 运行中的节点边界检查点若持久化层检测到
  * 版本冲突将抛 {@link com.lswq.longtask.api.exception.OptimisticLockException},
  * 本类不捕获, 直接向上传播.
+ * 协调线程自有落盘 (超时判弃终态、剪枝 SKIPPED) 例外 (M2): 失败记 ERROR
+ * {@code scheduler.persistDegraded} 后继续调度 —— 协调线程是全图唯一收敛路径, 不能被
+ * 单次落盘失败击穿; 内存终态统一由 {@code persistFinal} 兜底落盘.
  */
 public final class DagScheduler {
 
@@ -277,10 +280,18 @@ public final class DagScheduler {
         // 先让 failed 生效再落终态: 阻断僵尸 worker 的下游派发 (worker 侧同时查 h.abandoned).
         String cause = "TimeoutException: node exceeded " + h.timeoutMillis
                 + "ms; interrupted and abandoned (side effects may still be running)";
-        instance.mutateAndCheckpoint(() -> {
-            instance.setError(h.nodeId, cause);
-            instance.setNodeStatus(h.nodeId, NodeStatus.FAILED);
-        }, () -> persistCheckpoint(instance));
+        try {
+            instance.mutateAndCheckpoint(() -> {
+                instance.setError(h.nodeId, cause);
+                instance.setNodeStatus(h.nodeId, NodeStatus.FAILED);
+            }, () -> persistCheckpoint(instance));
+        } catch (RuntimeException persistError) {
+            // M2: 协调线程是全图唯一的收敛路径, 单次落盘失败不得把它炸掉 ——
+            // 判弃已在内存生效 (abandoned + FAILED), 磁盘终态由 persistFinal 兜底.
+            log.error("scheduler.persistDegraded instanceId={} nodeId={} op=timeoutAbandon cause={} "
+                            + "-- terminal FAILED kept in memory; persistFinal will retry the landing",
+                    instance.instanceId(), h.nodeId, persistError.toString(), persistError);
+        }
     }
 
     /**
@@ -502,7 +513,14 @@ public final class DagScheduler {
                 log.warn("graph.branchPruned instanceId={} nodeId={} unsatisfiedEdges={}",
                         instance.instanceId(), node.id(), unsatisfiedEdges);
                 instance.setNodeStatus(node.id(), NodeStatus.SKIPPED);
-                persist(instance);
+                try {
+                    persist(instance);
+                } catch (RuntimeException persistError) {
+                    // M2: 剪枝落盘失败不该伪装成节点业务失败 (worker 会把它记进 graph.nodeFailure);
+                    // 内存 SKIPPED 已生效, 由 persistFinal 统一落盘.
+                    log.error("scheduler.persistDegraded instanceId={} nodeId={} op=branchPruned cause={}",
+                            instance.instanceId(), node.id(), persistError.toString(), persistError);
+                }
             }
         }
     }
