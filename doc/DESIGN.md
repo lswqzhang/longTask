@@ -26,7 +26,7 @@
 1. [模块结构](#1-模块结构)
 2. [Demo 流程 DAG（flow.yaml）](#2-demo-流程-dagflowyaml)
 3. [节点状态与转移](#3-节点状态与转移)
-4. [引擎执行循环](#4-引擎执行循环)（含条件路由、乐观锁、协作式取消）
+4. [引擎执行循环](#4-引擎执行循环)（含条件路由、乐观锁、协作式取消、超时强制执行）
 5. [SPI 契约](#5-spi-契约)
 6. [重试与退避](#6-重试与退避)
 7. [持久化与恢复](#7-持久化与恢复)
@@ -170,8 +170,8 @@ flowchart LR
 > 全部边都是无条件边（`isActive` 恒为 true），因此 demo 走的是"上游全 SUCCESS 才就绪"的朴素拓扑路径；
 > 条件路由（`condition: {stateKey, equals}`）与替代上游剪枝在 demo 里未使用，仅由 `RuntimeHardeningTest` 自建小图覆盖。
 > `delete_image / image_info / insert_image / upload_image / html` 未写 `timeout`，取 `GraphNode` 的缺省 5 min（`LongTaskProperties.defaultTimeout` 当前不参与该缺省）。
-> **`timeout` 目前只是声明性元数据** —— 它被解析、校验（正整数毫秒）、放进 `NodeContext`、打进 `node.start` 日志，
-> 但框架不做任何强制执行（没有 `Future.get(timeout)`、没有中断）。需要超时中断请由业务节点自行实现。
+> **`timeout` 自 H3 起强制执行**（见 §4.6）：它仍被解析、校验（正整数毫秒）、放进 `NodeContext`、打进 `node.start` 日志，
+> 但协调线程现在按 attempt 截止期做"先中断、后判弃"两步裁决；`longtask.scheduler.timeout-enforcement=false` 可退回声明性行为。
 
 ---
 
@@ -212,7 +212,7 @@ stateDiagram-v2
 
 ## 4. 引擎执行循环
 
-`DagScheduler` 使用就绪队列 + `ExecutorService` 的**流水线调度**：按空闲槽位（`parallelism - inFlight`）持续派发，worker 一结束就唤醒协调线程补位，不等整批；任一节点失败立即短路。
+`DagScheduler` 使用就绪队列 + `ExecutorService` 的**流水线调度**：按空闲槽位（`parallelism - liveWorkers(handles)`）持续派发，worker 一结束就唤醒协调线程补位，不等整批；任一节点失败立即短路。在途 worker 由 `handles` 表逐个跟踪（见 §4.2 / §4.6），超时判弃的僵尸 worker 不再计入 `liveWorkers`。
 
 ### 4.1 submit / run 调用链
 
@@ -248,31 +248,36 @@ runManaged():
      否则 WARN graph.claimConflict 后原样上抛 —— 零节点派发、零状态覆写 (见 §4.4)
   2. pushReady() 把所有"上游全 SUCCESS（或无上游/上游边均未激活）"的节点入队
      ready = ConcurrentLinkedQueue<GraphNode>，scheduled = 去重集合
-     inFlight = AtomicInteger，workerDone = LinkedBlockingQueue<Object>（唤醒信号）
+     handles = ConcurrentHashMap<nodeId, NodeHandle(future/deadline/abandoned/finished)>（H3 起取代裸计数）
+     workerDone = LinkedBlockingQueue<Object>（唤醒信号）
   3. LOOP:
-       if failed → 等 inFlight 归零（每个 worker 的 finally 必投一个 DONE_SIGNAL）后 break
-       slots = parallelism - inFlight；从 ready 至多取 slots 个组成 batch
+       if failed → 等 liveWorkers(handles) 归零（每个 worker 的 finally 必投一个 DONE_SIGNAL；
+                    被放弃的僵尸不算在途、不与其信号）后 break
+       slots = parallelism - liveWorkers(handles)；从 ready 至多取 slots 个组成 batch
        batch 为空：
-           inFlight == 0 → break
-           否则 awaitWorkerSignal()   // poll(60s)；超时且仍在途则 WARN scheduler.noSignal 后重查
+           liveWorkers == 0 → break
+           否则 awaitWorkerSignal()   // 等待窗口 = min(60s, 最近节点超时截止期)；每轮返回前做超时裁决 (见 §4.6)
        逐个派发（一旦 failed 置位即停止派发，未派发的留在 ready 由收尾统一置 SKIPPED）：
-           inFlight++ → executor.submit(worker)
-             RejectedExecutionException（池已 shutdown）→ inFlight--、failed=true、
+           登记 NodeHandle → executor.submit(worker)（先 Thread.interrupted() 清残留中断标记）
+             RejectedExecutionException（池已 shutdown）→ 撤句柄、failed=true、
                  ERROR graph.submitRejected、停止派发
-           worker：retryExecutor.runNode(...)
+           worker：retryExecutor.runNode(..., checkpoint = persistGuarded(handle))
+             （persistGuarded：已放弃 → 抛 NodeAbandonedException 拒写；否则刷新本 attempt
+               截止期(心跳) 再 persistCheckpoint）
              成功 → markInactiveBranches()   // 条件边剪枝
-                    pushReady()              // 下游入队
+                    pushReady()              // 下游入队（failed 或本句柄已放弃则跳过）
              任何 Throwable（含 Error）→ failed.set(true)；ERROR graph.nodeFailure
-             finally → inFlight-- ；workerDone.offer(DONE_SIGNAL)
+             finally → handle.finished=true ；workerDone.offer(DONE_SIGNAL)
   4. failed        → markUnreachedAsSkipped（给未到达节点写 __skipped_by_failure__ 标记后置 SKIPPED）
                      + overall = FAILED
      allReachedTerminal → overall = SUCCESS       // SUCCESS / SKIPPED 均视为终态
      否则             → overall = FAILED
+     （收尾前 reassertAbandoned：僵尸可能已在内存把放弃节点翻回 SUCCESS，按放弃名单强制改回）
   5. persistFinal(instance, claimToken)；输出 graph.runComplete + graph.success / graph.failed
      // 撞锁时回查最新快照: holder 是他人 token → WARN graph.finalClaimLost, 放弃终态写上抛 (见 §4.4)
 ```
 
-无丢唤醒的关键约定：worker 在 `finally` 里**先** `inFlight.decrementAndGet()` **再**投信号，而下游入队（`pushReady`）发生在递减之前 —— 因此协调线程观察到 `inFlight == 0` 时，所有已完成节点的下游必然已进 `ready`，可以直接收敛退出，不需要额外轮询。
+无丢唤醒的关键约定：worker 在 `finally` 里**先**置 `handle.finished` **再**投信号，而下游入队（`pushReady`）发生在置位之前 —— 因此协调线程观察到 `liveWorkers == 0` 时，所有已完成节点的下游必然已进 `ready`，可以直接收敛退出，不需要额外轮询。被超时放弃（`handle.abandoned`）的节点从 `liveWorkers` 中即时剔除：僵尸交不交信号都不再影响收敛。
 
 worker 捕获的是 `Throwable` 而不是 `Exception`：节点抛 `Error`（`NoClassDefFoundError`、`StackOverflowError` 等）时，若只接 `Exception`，它会跑进 `executor.submit` 丢弃的 `Future` 里消失 —— 节点永远停在 RUNNING，`failed` 也不置位。现在 `RetryExecutor` 先把节点落成 `FAILED` 并写入 `nodeErrors`，再由 worker 置 `failed`，整图收敛为 `FAILED`。`RuntimeHardeningTest.node_throwing_error_is_recorded_and_stops_the_graph` 钉住这条。
 
@@ -349,6 +354,33 @@ persistFinal(instance, claimToken)   // runManaged 的收尾检查点, 预算 5 
 | 上游失败/整图中止（压根没轮到） | `markUnreachedAsSkipped` | `__skipped_by_failure__:<触发失败的节点 id>` | 复位为 `PENDING`、清 error、`attempts=0`，重跑 |
 
 没有标记时二者不可区分，于是"重试失败节点 A"永远救不回与 A 无上下游关系的兄弟分支：`resetForRetry` 只复位 A 及其传递下游，未落在该闭包里的 SKIPPED 会永久卡住实例（整图再也回不到 SUCCESS）。标记随快照落盘，换 JVM 接管同样可辨。`SkippedProvenanceTest` 四例分别钉住：兄弟分支被救回、剪枝保持、取消后 resume 重跑未执行节点、只重试下游时不留下过期声明。
+
+### 4.6 超时强制执行（H3）
+
+节点的 `timeout`（每 attempt、毫秒；未声明取 `longtask.default-timeout`）由协调线程强制执行，
+`awaitWorkerSignal` 的等待窗口收缩到最近截止期，每轮做两步裁决：
+
+```text
+enforceTimeouts():                                // 每轮 awaitWorkerSignal 顶部
+  对每个未落定句柄 h（finished=false 且未 abandoned）:
+    due = h.interruptedAt<0 ? h.deadline : h.interruptedAt + 2000ms(宽限期)
+    now >= due → fireNodeTimeout():
+      第一拍: WARN node.timeout.interrupt; future.cancel(true)  // 给可中断节点体面失败的机会
+      第二拍(宽限期内仍未交信号):
+        h.abandoned=true; failed=true
+        WARN node.timeout.abandoned
+        调度器替节点落终态: nodeErrors[nodeId]="TimeoutException: node exceeded Nms; interrupted
+            and abandoned (side effects may still be running)"; status=FAILED（带版本 persistCheckpoint）
+    否则 waitMs = min(waitMs, due-now)             // 判弃后无人在途时窗口归零, 立刻收敛
+```
+
+三条配套机制：
+
+- **心跳按 attempt 刷新**：worker 的检查点回调换成 `persistGuarded(handle)` —— 每次通过检查的跃迁（每 attempt 的 RUNNING / SUCCESS / FAILED）都把 `deadline` 重置为 `now + timeout`。三次 400ms 的重试在 `timeout: 700` 下不会因"总时长超一个 timeout"被误杀（`TimeoutEnforcementTest.per_attempt_heartbeat_...` 钉住）。
+- **僵尸拒写**：放弃后 `persistGuarded` 对该节点的一切后续落盘抛包内的 `NodeAbandonedException`（worker 的 `catch(Throwable)` 与 `markFailed` 的 persistError 兜底就是终点），"超时后才跑完"的 SUCCESS 回写永远进不了 store；收尾前 `reassertAbandoned` 再把内存里可能被僵尸翻掉的终态强制改回，守住 `submit` 返回对象与 `persistFinal`。残余风险只剩微秒级窗口与**节点副作用**——被放弃的线程可能还在写业务外部状态，这是"判弃"哲学下唯一诚实的口径（见 INTEGRATION 节点契约）。
+- **池线程中断残留清理**：worker lambda 开头 `Thread.interrupted()`——上一个被 `cancel(true)` 的僵尸吞掉中断后，标记可能留在池线程上，不能砍到复用同线程的下一次任务。
+
+与既有语义的接缝：超时终态是节点 FAILED（走 H1 的路——`resume` 硬拒绝、`retry(nodeId)` 复位重跑）；判弃写与运行中检查点一样可被跨进程取消转成 `TaskCancelledException`；`timeoutEnforcement=false`（`longtask.scheduler.timeout-enforcement`）整体退回声明性行为，包括 60s 满窗等待。
 
 ---
 
@@ -540,6 +572,7 @@ resumeInternal(id, rejectFailed=false)   // 复用恢复 + 调度循环，绕过
 | `LoggingTest` / `BadCaseLogTest` | `node.start / node.success / graph.start / graph.success` 事件；失败路径 `node.failed` + `BAD_CASE` Marker；重试耗尽的 error 文本可见。 |
 | `RuntimeHardeningTest` | 12 例：`retry` 重置目标及传递下游；条件边只激活匹配分支（`pass=SUCCESS`/`fail=SKIPPED`）；并行检查点落盘仍有效且 attempts 可见；同版本但 YAML 变更后 `resume` 被拒；遗留 `RUNNING` 被 `resume` 归一为 PENDING 后续跑（篡改快照后必须 `store.save` 才生效）；取消在节点安全检查点生效（`overall=FAILED`、下游 `SKIPPED`、`__cancel__` 标记）；取消空闲实例后 `CancellationRegistry.isCancelled` 仍为 `false`（静态表不泄漏）；节点抛 `Error` 后该节点 `FAILED` + `nodeErrors` 有文本、下游 `SKIPPED`、整图 `FAILED`；`submit`/`resume` 原样抛 `IncompatibleGraphVersionException`、`IllegalStateException`（不再裹 `RuntimeException`）；无取消标记的乐观锁冲突原样上抛 `OptimisticLockException`；终态检查点重放有 5 次预算（用尽后上抛，不会无限重试）；取消与冲突争抢下终态仍落盘（store 里不留 `RUNNING`、`__cancel__` 可见）。 |
 | `OwnerClaimTest` | 4 例（H2 owner 认领）：认领写撞锁时零节点派发、零快照落盘；运行中被 takeover（外部改写 `ownerToken` 并推进版本）后终态写被放弃（`graph.finalClaimLost`）且 `submit` 上抛 `OptimisticLockException`、磁盘保留接管者状态；遗留死 `ownerToken` 的崩溃快照可被 `resume` 认领接管并换新 token 跑完；串行重复 `submit` 认领不自撞、幂等返回 SUCCESS（每次换新 token、不重跑节点）。 |
+| `TimeoutEnforcementTest` | 4 例（H3 超时强制）：可中断节点在 `timeout+grace` 内经 interrupt 走常规 FAILED（error 为 `InterruptedException` 文本）；吞中断僵尸节点在 `500ms+2s` 窗口内判弃、`submit` 收敛 FAILED（磁盘 error 含 `TimeoutException/abandoned`），僵尸放行后迟到 SUCCESS 被拒——store 版本与终态纹丝不动；心跳按 attempt 刷新使 3×400ms 重试在 `timeout: 700` 下正常跑满 3 次并 SUCCESS；`timeout-enforcement=false` 时 1.3s 慢节点（声明 500ms）不受任何裁决照常 SUCCESS。 |
 | `SkippedProvenanceTest` | 4 例：兄弟分支因上游失败被标 `__skipped_by_failure__` 后，`retry(失败节点)` 能把它救回并跑到 SUCCESS（标记随快照落盘，换 JVM 同样可辨）；条件边剪枝产生的 SKIPPED **不**被 `resume` 复活；取消后 `resume` 重跑从未执行的节点；只重试下游且上游仍 FAILED 时实例停在 PENDING、不留过期的跳过声明。 |
 | `JsonFileStoreEngineTest` | 2 例：把引擎接到生产 `JsonFileStateStore` 上跑（此前引擎级零覆盖）—— 软取消返回 `FAILED` 实例且磁盘上不留 `RUNNING`；崩溃态（节点停在 `RUNNING`）从文件快照 `resume` 后跑完且不留 `RUNNING`。 |
 | `JsonFileStateStoreTest` | （在 `longtask-store-json` 模块内）9 例：原子写后能按版本回读检查点（目录只留 `.json` + `.lock`，无 `.tmp` 残留）；stale `expectedVersion` 被拒并抛 `OptimisticLockException`；损坏 JSON 抛 `CorruptedStateStoreException` 而非当作实例不存在；未知字段被忽略但未知状态枚举名判为快照损坏；`order/1` 与 `order_1` 折名碰撞时拒绝覆盖；`delete` 连带清掉 sidecar 锁；`listByStatus` 跳过坏文件但仍返回好文件；sidecar 被外部持锁时等待有界（约 2s 后 `IllegalStateException`）且不留半写快照；文件系统不支持咨询锁时一次性降级为进程内串行、写入照常成功。 |
@@ -554,6 +587,7 @@ resumeInternal(id, rejectFailed=false)   // 复用恢复 + 调度循环，绕过
 | `longtask.store.json.path` | string | `./data/longtask` | 是 | `*.json` 实例根目录（`Map<String,String>` 形式读取） |
 | `longtask.executor.max-pool-size` | int | `16` | 是 | **同时**决定 `Executors.newFixedThreadPool` 线程数与 `DagScheduler.parallelism`；只服务节点 worker，`submitAsync` 另用引擎自有的 dispatch 池 |
 | `longtask.default-timeout` | Duration | `5min` | 是 | 注入 `YamlGraphParser`，作为**未声明 `timeout:` 的节点**的缺省超时 |
+| `longtask.scheduler.timeout-enforcement` | bool | `true` | 是 | H3：协调线程是否强制执行节点超时（先中断、2s 宽限后判弃，§4.6）。`false` 退回纯声明性元数据 |
 | `longtask.default-retry.{max-attempts,interval-ms,backoff}` | int/long/string | `1 / 1000 / FIXED` | 是 | 同上，作为**未声明 `retry:` 的节点**的缺省重试策略 |
 | `longtask.demo.enabled` | bool | `true` | 是（demo） | `DemoRunner` + `DemoOperatorsRunner` 总开关，`@Value` 读取 |
 | `longtask.demo.ops.enabled` | bool | `true` | 是（demo） | `DemoOperatorsRunner` 开关 |
@@ -563,7 +597,7 @@ resumeInternal(id, rejectFailed=false)   // 复用恢复 + 调度循环，绕过
 > 所有 Bean 均 `@ConditionalOnMissingBean`，便于业务侧覆盖。`longtask.demo.*` 不在 `LongTaskProperties` 中，由 demo 模块用 `@Value` 直接读取。
 > `default-timeout` / `default-retry` 经由 `longTaskYamlGraphParser` Bean 注入 `YamlGraphParser`，再传给 `DefaultLongTaskEngine`；
 > 覆盖自己的 `YamlGraphParser` Bean 即可换掉这套缺省值（`longtask-test` 里直接 `new YamlGraphParser(Duration, RetryPolicy)` 也是同一入口）。
-> 注意 `timeout` 仍是**声明性元数据**：随 `NodeContext` 传给节点，框架本身不做超时中断。
+> `timeout` 自 H3 起**强制执行**（§4.6）：随 `NodeContext` 传给节点的同时，协调线程按它做"中断→判弃"裁决；`longtask.scheduler.timeout-enforcement=false` 时退回声明性元数据。
 
 ---
 
@@ -589,7 +623,9 @@ Demo 节点用 Log4j2 `BAD_CASE` Marker 标记关键错误路径，可由 `Loggi
 | `graph.finalClaimLost` | 终态落盘撞锁且最新快照 holder 是他人 token（已被 takeover），放弃终态写 | `instanceId, expectedVersion, actualVersion`（上抛 `OptimisticLockException`，不覆盖接管者进度） |
 | `graph.versionlessStore` | `StateStore.supportsVersionedSave()` 为 false —— owner 认领/取消传播的乐观锁防御全部失效 | 无参数，进程内一次性 WARN（`AtomicBoolean` 去重） |
 | `graph.submitRejected` | 节点 worker 池已 `shutdown`，无法派发 | `instanceId, nodeId, cause`（整图随即判 FAILED） |
-| `scheduler.noSignal` | 协调线程 60s 没收到 worker 结束信号但仍有在途节点 | `instanceId, inFlight`（理论不应发生，出现即说明信号丢失） |
+| `scheduler.noSignal` | 协调线程按满 60s 常规窗口等待仍无 worker 结束信号且仍有在途节点（存在近截止期时的短轮询不触发本条） | `instanceId, inFlight`（理论不应发生，出现即说明信号丢失） |
+| `node.timeout.interrupt` | 本 attempt 超出声明 `timeout`，第一拍：`future.cancel(true)` 中断节点线程（H3，§4.6） | `instanceId, nodeId, timeoutMs, cause`（此后 2s 宽限期） |
+| `node.timeout.abandoned` | 第二拍：宽限期已过仍未交信号，判弃 —— 调度器替节点落 FAILED(timeout)，僵尸后续落盘被拒 | `instanceId, nodeId, timeoutMs, cause`（worker 线程可能仍在跑，副作用不保证停止） |
 | `graph.runComplete` | 主循环退出 | `instanceId, statuses(全节点状态摘要)` |
 | `graph.success` / `graph.failed` | 整体终态 | `instanceId, graphId` |
 | `graph.version_drift` | 同 MAJOR 但 MINOR/PATCH 不同 | `instanceId, stored, current` |

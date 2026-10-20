@@ -190,7 +190,7 @@ nodes:                      # 必填, 至少 1 个
   - id: start               # 必填, 节点 id, 在图内唯一
     name: 开始              # 选填
     type: myStartNode       # 必填, 对应 Spring bean 名(@Component("myStartNode"))
-    timeout: 30000          # 选填, 缺省取 longtask.default-timeout（默认 5min；仅作声明，不强制执行）
+    timeout: 30000          # 选填, 缺省取 longtask.default-timeout（默认 5min；按每次尝试强制执行，见 §6.6）
     retry:                  # 选填, 缺省取 longtask.default-retry.*（默认 maxAttempts=1, 不重试）
       maxAttempts: 3
       intervalMs: 1000
@@ -293,7 +293,7 @@ record NodeContext(
     SemVer graphVersion,    // 流程定义版本
     String nodeId,          // 当前节点 id
     int attempt,            // 当前是第几次尝试 (1-based)
-    Duration timeout,       // 节点声明的超时（框架不强制执行，见 §6.4）
+    Duration timeout,       // 节点声明的超时（框架按 attempt 强制执行，见 §6.6）
     Logger logger,          // SLF4J，logger 名 longtask.node.<nodeId>
     Map<String, Object> attrs,          // 预留扩展（不可变）
     CancellationProbe cancellationProbe // 取消探针
@@ -487,14 +487,11 @@ engine.cancel("order-2025-001");
 
 `TaskCancelledException` 因此只作为**框架内部的节点边界信号**存在（`RetryExecutor` 在每次尝试前抛、检查点冲突且确认到 `__cancel__` 时抛），它会被 worker 的 `catch (Throwable)` 收下并收敛成 FAILED 实例 —— 业务侧不需要、也几乎不可能在 `submit`/`resume` 上捕获到它。节点内主动抛它同样是合法的让出方式。
 
-**注意**：`cancel` 是"软取消"，且**框架不会强制中断任何节点**。可用的让出手段：
+**注意**：`cancel` 是"软取消"，且**取消路径自身不强制中断任何节点**。可用的让出手段：
 
 - 在节点内轮询 `ctx.cancellationRequested()`（框架暴露的取消探针），长循环里主动抛 `TaskCancelledException` 退出；
-- 或自行检查 `Thread.interrupted()` —— 但框架**不会**调用 `Future.cancel(true)`，也不会中断 worker 线程，所以该标志不会被框架置起；
-- 节点里若自行起线程/线程池，需自己保证退出。
-
-> 节点的 `timeout` 字段**不能**用来做硬中断：它只被解析、校验、放进 `NodeContext` 并打进 `node.start` 日志，
-> 框架没有任何 `Future.get(timeout)` 或超时中断逻辑，超时不会让节点变 FAILED。需要超时请自己在节点内实现。
+- 或自行检查 `Thread.interrupted()` —— `cancel` **不会**置起该标志；但要留意：即便没取消，**超时裁决**（见 §6.6）到点也会 `Future.cancel(true)` 中断 worker 线程，检查中断标志时无法区分两者；
+- 节点里若自行起线程/线程池，需自己保证退出（超时判弃只中断 worker 线程本身，节点自管子线程不受影响）。
 
 ### 6.5 续跑（resume）
 
@@ -524,6 +521,22 @@ TaskInstance ti = engine.resume("order-2025-001");
 - 集群下把 instance 派发到另一 JVM 续跑（owner 转移）。
 - 修好失败的根节点后救回整张图：`retry(instanceId, 失败节点)` 会复位该节点及其下游，内部再走一次 `resumeInternal`（跳过残余 FAILED 检查，兄弟 SKIPPED 由 `recoverInterrupted` 连带复位重跑），实例可以重新收敛到 SUCCESS（`SkippedProvenanceTest` 钉住）。
 
+### 6.6 超时强制执行（H3）
+
+节点的 `timeout`（毫秒，未声明取 `longtask.default-timeout`）现在**由框架强制执行**，按**每次尝试**计：
+
+1. 本 attempt 超期 → 框架对 worker 线程 `Future.cancel(true)`（`node.timeout.interrupt` WARN）。可中断的节点（阻塞在 sleep/wait/可中断 IO）就此走常规 FAILED 路径，`nodeErrors` 里是它抛出的异常文本（通常 `InterruptedException: …`）。
+2. 2s 宽限期内节点仍没返回 → **判弃**（`node.timeout.abandoned` WARN）：调度器替节点落 `FAILED`，error 文本 `TimeoutException: node exceeded Nms; interrupted and abandoned (side effects may still be running)`，整图随即收敛（下游 SKIPPED 带失败溯源）。`submit` 正常返回 FAILED 实例，不抛异常。
+3. 僵尸节点之后跑完也不许翻案：它的任何落盘被框架拒绝，store 维持判弃终态。
+
+**必须知道的两条副作用**：判弃只是"框架不再等你"，节点线程可能仍在运行、**外部副作用（写库、调下游）还会继续发生**——超时过的节点必须幂等，重跑（`retry(nodeId)`）前要有这个预期。吞中断的节点（busy-spin、catch InterruptedException 不恢复标志）只会走判弃路径，白白占一个池线程。
+
+心跳按 attempt 刷新：重试策略下的每个新尝试都重新获得完整的 `timeout` 预算，累计时长超过单个 `timeout` 不会误杀（`TimeoutEnforcementTest.per_attempt_heartbeat_...` 钉住）。
+
+关闭方式：`longtask.scheduler.timeout-enforcement: false`（退回纯声明性元数据，挂死节点 = 整图永久挂死，仅调试用途）。
+
+> 超时终态是节点 `FAILED`：`resume` 会对残余 FAILED 硬拒绝（§6.5），恢复一律走 `retry(instanceId, nodeId)`。
+
 ---
 
 ## 7. 配置参考
@@ -535,7 +548,8 @@ TaskInstance ti = engine.resume("order-2025-001");
 | `longtask.store.type` | string | `json` | **仅支持 `json`**。自定义 store 的正确做法是**自己声明一个 `StateStore` Bean**（自动装配是 `@ConditionalOnMissingBean`，你的 Bean 会直接顶掉默认的），**不是**把该值改成 `custom` —— 若没有自己的 Bean 而填了别的值，启动即抛 `IllegalStateException`。 |
 | `longtask.store.json.path` | string | `./data/longtask` | `JsonFileStateStore` 根目录；不存在会自动创建。 |
 | `longtask.executor.max-pool-size` | int | `16` | **生效**：节点 worker 固定线程池大小，同时作为调度器的 `parallelism`。`submitAsync` 不占这个池（引擎自有 dispatch 池），无需为异步提交预留槽位。 |
-| `longtask.default-timeout` | Duration | `5min` | **生效**：YAML 节点**未写 `timeout:`** 时的缺省值，注入 `YamlGraphParser` 后随 `NodeContext.timeout()` 传给节点。裸数字按毫秒解析（`60000` = `60s`）。框架本身不做超时中断。 |
+| `longtask.default-timeout` | Duration | `5min` | **生效**：YAML 节点**未写 `timeout:`** 时的缺省值，注入 `YamlGraphParser` 后随 `NodeContext.timeout()` 传给节点。裸数字按毫秒解析（`60000` = `60s`）。该超时**强制执行**（先中断、2s 宽限后判弃，见 §6.6）。 |
+| `longtask.scheduler.timeout-enforcement` | bool | `true` | **生效**：H3 超时裁决总开关。`false` 时 `timeout` 退回纯声明性元数据（挂死节点 = 整图永久挂死），仅调试用途。 |
 | `longtask.default-retry.max-attempts` | int | `1` | **生效**：YAML 节点**未写 `retry:`** 时的缺省重试次数（`1` = 不重试）。 |
 | `longtask.default-retry.interval-ms` | long | `1000` | **生效**：同上，缺省退避间隔。 |
 | `longtask.default-retry.backoff` | string | `FIXED` | **生效**：同上，缺省退避类型（`FIXED` / `EXPONENTIAL`，大小写不敏感）。 |
@@ -548,7 +562,7 @@ YAML 内**节点级**配置会覆盖这些默认值：
 nodes:
   - id: foo
     type: myNode
-    timeout: 30000          # 覆盖 longtask.default-timeout（框架不强制执行）
+    timeout: 30000          # 覆盖 longtask.default-timeout（每次尝试的执行超时，强制，见 §6.6）
     retry:                  # 覆盖 longtask.default-retry.*
       maxAttempts: 3
       intervalMs: 1000
@@ -843,7 +857,9 @@ logback / log4j2 配 `%X{instanceId}` / `%X{nodeId}` 即可在日志中自动带
 | `graph.claimConflict` | 派发前 owner 认领写撞锁——另一调度器持有该实例，拒绝派发任何节点后原样上抛（§4.4/§9.6） | instanceId, expectedVersion, actualVersion |
 | `graph.finalClaimLost` | 终态落盘撞锁且最新快照 holder 是他人 `ownerToken`（已被 takeover），放弃终态写上抛 | instanceId, expectedVersion, actualVersion |
 | `graph.versionlessStore` | `StateStore.supportsVersionedSave()` 为 false，认领/落盘权防御整体失效；进程内一次性 WARN | 无 |
-| `scheduler.noSignal` | 协调线程 60s 未收到 worker 结束信号但仍有在途节点 | instanceId, inFlight |
+| `scheduler.noSignal` | 协调线程按满 60s 常规窗口等待仍无 worker 信号且仍有在途节点（超时近截止期引起的短轮询不触发） | instanceId, inFlight |
+| `node.timeout.interrupt` | 本 attempt 超出 `timeout`，第一拍 `Future.cancel(true)` 中断节点线程（§6.6） | instanceId, nodeId, timeoutMs, cause |
+| `node.timeout.abandoned` | 2s 宽限期内仍未交信号，判弃：节点被调度器落 FAILED(timeout)，整图收敛；僵尸落盘此后被拒 | instanceId, nodeId, timeoutMs, cause |
 | `store.fileLockUnsupported` | sidecar 咨询锁不被文件系统支持，一次性 WARN 后退化为进程内串行 | dir, cause |
 | `store.atomicMoveUnsupported` | `ATOMIC_MOVE` 不被支持，一次性 WARN 后改用普通 rename（读者可能看到半写快照） | dir, cause |
 | `store.lockFileDeleteFailed` | `delete` 时 sidecar `.lock` 残留，清理失败 | instanceId, msg |

@@ -9,7 +9,7 @@
 
 框架结构清晰：API 模型（StateGraph/TaskInstance/State）、解析（YamlGraphParser）、调度（DagScheduler+RetryExecutor）、存储 SPI（StateStore + JsonFileStateStore）分层合理，owner-JVM 契约、取消传播、SKIPPED 溯源、乐观锁重试等关键语义都有注释和设计文档（doc/DESIGN.md）背书。近几轮"加固"提交修复了一批真实并发缺陷（终态落盘基线重放、Throwable 兜底、dispatch/worker 池分离防自死锁、sidecar FileLock、safeName 折名碰撞拒绝），测试覆盖了取消冲突、resume、断点续跑、流水线调度等主路径。
 
-剩余风险集中在两类：**多入口对"同一实例被并发执行"没有防御**（与集群前提耦合），以及**少数"静默失效"路径**（FAILED 节点 resume 语义与文档相反、超时不执行、持久化异常被 WARN 吞掉）。
+剩余风险集中在两类：~~**多入口对"同一实例被并发执行"没有防御**（与集群前提耦合）~~（H2 已修：owner 认领 + 终态落盘权），以及~~**少数"静默失效"路径**~~（H1 resume 语义、H3 超时强制执行均已修；仍存留持久化异常被 WARN 吞掉的 M2）。
 
 ## 二、发现清单
 
@@ -27,10 +27,11 @@
 - 建议：入口做最小防御——`submit`/`resume` 时若 store 中 `overall=RUNNING` 且 `updatedAt` 在最近 N 秒内，拒绝并抛 `IllegalStateException`；或提供基于 `save(instance, expectedVersion)` 的"认领"写（原子把 PENDING/FIRST-RUN 置 RUNNING）。至少在 README/INTEGRATION 把"重复提交 = 数据破坏"写明。
 - 修复记录（2026-10-21，采纳建议中的"认领写"方案并延伸到终态落盘权）：`DagScheduler.run` 生成 per-run 随机 `claimToken`，派发任何节点前 `claimOwner` 把 `ownerToken`+`overall=RUNNING` 做一笔带版本认领写 —— 版本已被他人推进即抛 `OptimisticLockException`（`graph.claimConflict` WARN），零节点派发、零状态覆写（比"RUNNING+时间窗拒绝"更准：时间窗是启发式，认领是原子 CAS）。`persistFinal` 撞锁时回查最新快照 holder：非本令牌（已被 takeover）→ WARN `graph.finalClaimLost`、**放弃终态写**并上抛，不再无条件重放基线覆盖接管者；holder 为自家令牌或缺令牌历史快照时维持既有"重放 + 取消并回"路径，软取消语义与 5 次预算不变。`TaskInstance` 新增 `ownerToken` 字段并随 `JsonFileStateStore`/`InMemoryStateStore` 快照往返；`StateStore` 新增 `supportsVersionedSave()`（默认 false → 一次性 `graph.versionlessStore` WARN，M4 的静默退化由此可见）。崩溃接管天然通过（无人推进版本），串行重入不自撞（加载后基线对齐）。DESIGN §4.2/§4.4/§7/日志表/异常表、INTEGRATION §8.1 契约与 JDBC 骨架/§9.5/§9.6/§10.1/§10.2/§11 已同步。`OwnerClaimTest` 4 例钉住：认领撞锁零派发、takeover 后终态写放弃且磁盘保留接管者状态、死 token 快照可被 resume 认领接管换新、串行重复 submit 幂等。
 
-**H3. 节点 `timeout` 不强制执行：挂死的业务节点 = 整图永久挂死**
+**H3. 节点 `timeout` 不强制执行：挂死的业务节点 = 整图永久挂死 —— 已修复（2026-10-21）**
 - 位置：`RetryExecutor.java:74-79`（timeout 只进日志与 `NodeContext`）；`DagScheduler.awaitWorkerSignal:182-187`（60s poll 只 WARN 不超时退出）。
 - 影响：DESIGN.md:173-174 已明确这是声明性元数据、"需要超时中断由业务节点自行实现"，所以不算隐藏 bug；但运维后果是真实的：一个不返回的节点永远占 inFlight 槽位，协调线程每 60s 打一条 `noSignal` WARN，整图无终态、无告警升级路径，cancel 也只能等该节点自己检查 `cancellationRequested()`。对以"长时间任务"为定位的框架，这是最可能踩中的生产事故形态。
 - 建议：至少提供兜底开关——调度器级 `maxRunMillis` 超时后允许落 `FAILED(timeout exceeded)` 终态并放弃等待（worker 线程留 daemon）；或在 starter README 首屏提示"必须业务自带超时"。
+- 修复记录（2026-10-21，采纳"落终态并放弃等待"并做到 **per-attempt 粒度**）：`runManaged` 的在途计数换成 `NodeHandle` 表（future/deadline/abandoned/finished），`awaitWorkerSignal` 等待窗口收缩到最近截止期，每轮返回前两步裁决——第一拍 `Future.cancel(true)`（`node.timeout.interrupt`，可中断节点走常规 FAILED）；2s 宽限后第二拍判弃（`node.timeout.abandoned`）：调度器替节点落 `FAILED("TimeoutException: ...abandoned...")`（文本入 `nodeErrors`，未扩 `__` 保留键面），整图立即收敛，不等僵尸。僵尸拒写靠 worker 检查点换成 `persistGuarded`（abandoned 即抛包内 `NodeAbandonedException`），收尾前 `reassertAbandoned` 兜内存态；worker 开头 `Thread.interrupted()` 清池线程残留中断标记。心跳按 attempt 刷新（每跃迁重置 deadline），重试总时长超单个 timeout 不误杀。开关 `longtask.scheduler.timeout-enforcement` 默认**开**（timeout 由声明性变强制性，属行为变更；关 = 逐字节旧行为）。超时终态即节点 FAILED，自动接 H1 的 resume 硬拒绝 / `retry(nodeId)` 恢复语义。已知残余风险（如实记录）：判弃只保证**磁盘终态**不被翻案，僵尸线程的外部副作用可能继续发生，节点必须幂等。DESIGN §4.2/§4.6/配置表/日志表、INTEGRATION §6.4/§6.6/§7/§11 已同步。`TimeoutEnforcementTest` 4 例钉住 interrupt 收敛、判弃+迟到回写被拒（store 版本纹丝不动）、per-attempt 心跳、开关关闭退回旧行为。
 
 ### 中
 
@@ -66,7 +67,7 @@
 ## 三、做得好的点（抽查确认）
 
 - `persistFinal` 对乐观锁冲突的"重放基线 + 回带取消标记 + SUCCESS 优先于取消意图"设计有明确注释与测试（RuntimeHardeningTest 的 cancel-conflict 场景在日志里可见）。
-- worker 捕获 `Throwable`、`RejectedExecutionException` 回滚 inFlight、`awaitWorkerSignal` 有 noSignal 兜底唤醒——调度主循环没有已知的永久阻塞路径（除 H3 的节点挂死）。
+- worker 捕获 `Throwable`、`RejectedExecutionException` 回滚在途计数、`awaitWorkerSignal` 有 noSignal 兜底唤醒——调度主循环没有已知的永久阻塞路径（~~除 H3 的节点挂死~~；H3 已由超时强制执行闭环，见 §H3 修复记录）。
 - JsonFileStateStore：tmp+ATOMIC_MOVE、可选 fsync、咨询锁失效一次性降级 WARN、折名碰撞 `requireOwner` 拒绝、坏快照包 `CorruptedStateStoreException` 且 `listByStatus` 跳过不静默。
 - SKIPPED 双轨语义（剪枝 vs 失败兜底标记）+ resume 只复位带标记节点，溯源清晰且有针对性测试。
 - dispatch 池与 node 池分离并注释了自死锁成因。
@@ -76,10 +77,10 @@
 通过的核心场景：取消冲突、崩溃恢复、SKIPPED 溯源、流水线调度、YAML 校验、版本兼容、JSON store 单进程语义。缺口（对应上文）：
 1. ~~resume-on-FAILED 语义固化（H1）~~ 已钉（`ResumeTest`）；
 2. ~~同实例并发 submit/resume 的破坏性验证（H2）~~ 已钉（`OwnerClaimTest` 4 例）；
-3. 节点挂死下的调度器行为（H3）；
+3. ~~节点挂死下的调度器行为（H3）~~ 已钉（`TimeoutEnforcementTest` 4 例）；
 4. 替代上游 + 条件边组合导致整图 FAILED 的最小复现（M3）；
 5. `save(instance, expectedVersion)` 默认转发导致乐观锁退化（M4，已随 H2 补 `supportsVersionedSave()` WARN，仍缺把带版本 save 提为强制项的决策）。
 
 ## 五、建议处理顺序
 
-1. ~~H1~~（已修复）→ 2. ~~H2~~（已修复：owner 认领 + 终态落盘权）→ 3. H3（至少文档 + 调度级兜底）→ 4. M2/M4（可观测性与 SPI 契约）→ 5. M1/M3（性能与图语义正确性）→ 6. L 级清理。
+1. ~~H1~~（已修复）→ 2. ~~H2~~（已修复：owner 认领 + 终态落盘权）→ 3. ~~H3~~（已修复：per-attempt 超时强制，中断→判弃）→ 4. M2/M4（可观测性与 SPI 契约）→ 5. M1/M3（性能与图语义正确性）→ 6. L 级清理。
