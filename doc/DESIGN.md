@@ -467,6 +467,12 @@ if instance.errorOf("__cancel__") != null:                 // 被取消过的实
     清 __cancel__ 标记；overall = PENDING
     所有 RUNNING / FAILED 节点 → PENDING 且清空 error
     store.save(instance, loadedVersion) → setLoadedVersion(version)
+if 存在残余 FAILED 节点:                                    // H1: 入口硬拒绝, 零副作用
+    throw IllegalStateException("has FAILED terminal nodes [...] use retry(...)")
+    // pushReady 跳过 FAILED, 放行的"续跑"= 空转一圈原样落回 FAILED 的假续跑, 与静默失败
+    // 不可区分。检查放在取消清理之后: cancel→resume 的 RUNNING/FAILED 已被复位, 不算残余;
+    // retry 走 rejectFailed=false 的内部路径, 闭包外 FAILED 保持终态 (定向重试语义)。
+    // 救兄弟 SKIPPED: 对兄弟节点 id 调 retry, recoverInterrupted 会连带复位所有带标记节点。
 scheduler.recoverInterrupted(instance)   // 遗留 RUNNING → PENDING；带 __skipped_by_failure__ 标记的 SKIPPED → PENDING
 scheduler.run(instance, graph)           // pushReady 跳过 SUCCESS/RUNNING/SKIPPED/FAILED
 ```
@@ -480,7 +486,8 @@ resetForRetry: graph.resolveNode(idOrType)      // 先按 id 找，再按 type �
                    status = PENDING, error = null, attempts = 0
 overall = PENDING
 store.save(instance, loadedVersion) → setLoadedVersion(version)
-resume(id)   // 复用上面的恢复 + 调度循环
+resumeInternal(id, rejectFailed=false)   // 复用恢复 + 调度循环，绕过"残余 FAILED 硬拒绝"检查；
+                                         // 闭包外的 FAILED 节点保持终态（定向重试不被"全局重跑"污染）
 ```
 
 `cancel(id)`：最多 5 次尝试
@@ -501,7 +508,7 @@ resume(id)   // 复用上面的恢复 + 调度循环
 | `RetrySuccessTest` | 失败 2 次 → 第 3 次成功；整体 `SUCCESS`，`attempts=3`。 |
 | `RetryTest` | 所有重试耗尽 → `FAILED`；下游 `SKIPPED`，`attempts=5`。 |
 | `DagParallelTest` | `image_info` ‖ `aspose_restore` 均 `SUCCESS`（同批入队并行执行）。 |
-| `ResumeTest` | 篡改 `PENDING` → `resume()` 复用上游 `SUCCESS` 节点，续跑到 `SUCCESS`。 |
+| `ResumeTest` | 篡改 `PENDING` → `resume()` 复用上游 `SUCCESS` 节点，续跑到 `SUCCESS`；含残余 FAILED 节点的实例 `resume()` 抛 `IllegalStateException` 且零副作用（store 原样、error/标记不被抹掉），随后 `retry(失败节点)` 收敛到 `SUCCESS`。 |
 | `VersionCompatTest` | 同版本 resume 可跑；跨 MAJOR resume 抛 `IncompatibleGraphVersionException`；`SemVer` 解析与比较。 |
 | `YamlValidationTest` | 7 例：缺 `version`、`id` 重复、边指向未知节点、有环、`entry` 缺失、`name` 超长、`retry.backoff` 非法。 |
 | `GraphDefaultsTest` | 3 例：注入的 `defaultTimeout`/`defaultRetry` 生效且被节点级声明覆盖；裸 `new YamlGraphParser()` 保持旧的 `5min`/`NONE` 缺省；引擎把注入的 `YamlGraphParser` 一路传到 `NodeContext.timeout()`。 |
@@ -641,6 +648,7 @@ public interface LongTaskEngine {
 | `GraphValidationException` | `YamlGraphParser` | 缺 `version/id/entry`、节点 `id` 重复、边端点未知、有环、`name` 超长或含控制字符、`timeout` 非正整数毫秒、`backoff` 非 `FIXED/EXPONENTIAL` |
 | `IncompatibleGraphVersionException` | `DagScheduler.checkVersion` | 续跑时 MAJOR 变化 |
 | `IllegalStateException` | `DagScheduler.checkDefinition` | 同版本但 YAML 内容哈希变化 |
+| `IllegalStateException` | `DefaultLongTaskEngine.resume` 入口（`requireNoFailedNodes`） | 实例残余 FAILED 终态节点：resume 不重排 FAILED，放行只会空转原样落回 FAILED（假续跑），故硬拒绝且零副作用；改用 `retry`（见 §7.2 / INTEGRATION §6.5） |
 | `OptimisticLockException` | `StateStore.save(instance, expectedVersion)`、`DagScheduler.persistCheckpoint`、`persistFinal`（5 次重放用尽） | 落盘版本与期望不符（并发写 / 跨 JVM 抢占） |
 | `TaskCancelledException` | `RetryExecutor.runNode`、`DagScheduler.persistCheckpoint` | 尝试开始前检测到取消，或**运行中**写盘冲突后回查到 `__cancel__`；整图收尾不再抛（返回 FAILED 实例，§4.4） |
 | `CorruptedStateStoreException` | `JsonFileStateStore.load`、`listByStatus`（内部消化为 WARN） | 快照 JSON 解析失败，或状态枚举名/版本号取值无法解析 |

@@ -473,7 +473,7 @@ engine.retry("order-2025-001", "imageUploadNode");
 
 查找顺序是先按 `id`、找不到再按 `type`（多个节点同 type 时取第一个）。上游已 SUCCESS 的节点保留状态不被重算。
 
-复位范围是「目标节点 + 其传递下游」的闭包，**不含**与目标无上下游关系的兄弟分支。所以一次失败的整图里被兜底置 SKIPPED 的无关节点要靠 `resume` 来救（见 §6.5）；`retry` 只保证闭包内的节点回到 PENDING，同时清掉它们身上的 `__skipped_by_failure__` 标记，避免留下过期的失败归因。
+复位范围是「目标节点 + 其传递下游」的闭包，**不含**与目标无上下游关系的兄弟分支的复位*声明*——但 `retry` 内部走的恢复逻辑（`recoverInterrupted`）会连带复位**所有**带 `__skipped_by_failure__` 标记的 SKIPPED 节点，所以一次失败的整图里被兜底置 SKIPPED 的无关节点会随任意一次 `retry` 一起被救回；想单独救兄弟分支而**不**重跑失败节点，对兄弟节点 id 调 `retry` 即可。注意：残余 FAILED 节点存在时直接调 `resume` 会被入口硬拒绝（见 §6.5），不再有"靠 resume 救兄弟"的路径；`retry` 只保证闭包内的节点回到 PENDING，同时清掉它们身上的 `__skipped_by_failure__` 标记，避免留下过期的失败归因。
 
 ### 6.4 取消（cancel）
 
@@ -502,6 +502,8 @@ engine.cancel("order-2025-001");
 TaskInstance ti = engine.resume("order-2025-001");
 // 从 StateStore 加载 instance, 重新解析 yamlPath 指向的 YAML,
 // 校验 graph 版本兼容 (VersionResolver), 然后从所有 PENDING 节点续跑.
+// 注意: 实例若残余 FAILED 终态节点, 此调用抛 IllegalStateException（零副作用）——
+// resume 不重排 FAILED, 放行只会空转回 FAILED 假续跑; 请改用 retry（见下表）。
 ```
 
 续跑前 `recoverInterrupted` 会先把上次进程遗留的中间态复位成可续跑：
@@ -510,7 +512,7 @@ TaskInstance ti = engine.resume("order-2025-001");
 | --- | --- | --- |
 | `SUCCESS` | 保持 | 不重算 |
 | `RUNNING` | → `PENDING` 重跑 | 上次进程崩溃/被杀时正在执行的节点 |
-| `FAILED` | 保持 | **不主动复位**：重试失败节点请用 `retry`（或先 `cancel` 再 `resume`，取消态会把 RUNNING/FAILED 一起复位） |
+| `FAILED` | **入口硬拒绝** | 残余 FAILED 节点时 `resume` 抛 `IllegalStateException`（零副作用：不改 store、不清 error），拒绝"空转一圈原样 FAILED"的假续跑。重跑失败节点用 `retry`；先 `cancel` 再 `resume` 也可——取消清理会把 RUNNING/FAILED 一起复位为 PENDING |
 | `SKIPPED` 且 `nodeErrors` 带 `__skipped_by_failure__` | → `PENDING`、清 error、`attempts=0` 重跑 | 上次只是"没轮到"，这次上游已修好 |
 | `SKIPPED` 且无标记 | 保持 | 条件边剪枝的结果，本来就不该跑；resume 不会把它重新拉起 |
 
@@ -520,7 +522,7 @@ TaskInstance ti = engine.resume("order-2025-001");
 
 - JVM 在节点中途崩溃，重启后从持久化恢复。
 - 集群下把 instance 派发到另一 JVM 续跑（owner 转移）。
-- 修好失败的根节点后救回整张图：`retry(instanceId, 失败节点)` 会复位该节点及其下游，内部再走一次 `resume`，顺带把带 `__skipped_by_failure__` 标记的无关兄弟分支一起重跑，实例可以重新收敛到 SUCCESS（`SkippedProvenanceTest` 钉住）。
+- 修好失败的根节点后救回整张图：`retry(instanceId, 失败节点)` 会复位该节点及其下游，内部再走一次 `resumeInternal`（跳过残余 FAILED 检查，兄弟 SKIPPED 由 `recoverInterrupted` 连带复位重跑），实例可以重新收敛到 SUCCESS（`SkippedProvenanceTest` 钉住）。
 
 ---
 
@@ -764,6 +766,7 @@ JVM-B 调 engine.submit(...) → 加载 (version=M > N) → 续跑.
 | `GraphValidationException` | flow.yaml 校验失败 | 业务侧修复 YAML；提交前可在 CI 阶段校验。 |
 | `IncompatibleGraphVersionException` | resume 时 stored / current 跨 MAJOR | 业务侧发新版 instance 处理；旧 instance 标记废弃。 |
 | `IllegalStateException`（YAML hash mismatch） | **同一 `version` 下 flow.yaml 内容变了**，导致 `submit`(重入) / `resume` / `retry` 的定义一致性校验失败 | 最易踩的坑：改了 YAML 拓扑就必须升 `version`。否则老实例无法续跑。按日志里的 `stored=/current=` 哈希回滚文件或升版本。 |
+| `IllegalStateException`（残余 FAILED 节点） | `resume` 入口硬拒绝：实例存在 FAILED 终态节点（resume 不会重排它们，放行的"续跑"只会空转一圈原样落回 FAILED）。抛错零副作用，消息里列出节点 id | 用 `retry(instanceId, 失败节点)` 重跑失败节点；只想救回带 `__skipped_by_failure__` 标记的兄弟分支，对兄弟节点 id 调 `retry`（见 §6.5 状态表）。 |
 | `CorruptedStateStoreException` | `JsonFileStateStore.load` 解析快照 JSON 失败（文件损坏，**不等于**实例不存在） | 修复/清理该 `.json`；不要用 `submit` 直接覆盖，先确认历史状态可否恢复。 |
 | `NodeNotFoundException` | flow.yaml 的 `type` 找不到对应 bean | 检查 `@Component("xxx")` 名与 YAML 一致。 |
 | `OptimisticLockException` | `StateStore.save(instance, v)` 版本冲突。运行中检查点原样上抛；**整图收尾**检查点例外：它把冲突当作"重放版本基线再落盘"的信号，最多 5 次，用尽后才上抛（见 §10.2） | 重新 `load` 后再 `submit`；或派发到另一 JVM。 |

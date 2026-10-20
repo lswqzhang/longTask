@@ -1,0 +1,83 @@
+# longTask 代码审查报告
+
+- 日期：2026-10-21
+- 基线：`da7db11`（工作区 clean）
+- 范围：longtask-core / longtask-store-json / longtask-spring-boot-starter / longtask-test（~5053 行 Java，69 个文件）
+- 验证：`mvn test` 全模块通过（exit 0）
+
+## 一、总体评价
+
+框架结构清晰：API 模型（StateGraph/TaskInstance/State）、解析（YamlGraphParser）、调度（DagScheduler+RetryExecutor）、存储 SPI（StateStore + JsonFileStateStore）分层合理，owner-JVM 契约、取消传播、SKIPPED 溯源、乐观锁重试等关键语义都有注释和设计文档（doc/DESIGN.md）背书。近几轮"加固"提交修复了一批真实并发缺陷（终态落盘基线重放、Throwable 兜底、dispatch/worker 池分离防自死锁、sidecar FileLock、safeName 折名碰撞拒绝），测试覆盖了取消冲突、resume、断点续跑、流水线调度等主路径。
+
+剩余风险集中在两类：**多入口对"同一实例被并发执行"没有防御**（与集群前提耦合），以及**少数"静默失效"路径**（FAILED 节点 resume 语义与文档相反、超时不执行、持久化异常被 WARN 吞掉）。
+
+## 二、发现清单
+
+### 高
+
+**H1. `resume()` 对 FAILED 节点实际不会续跑，与类文档相反 —— 已修复（2026-10-21）**
+- 位置：`DagScheduler.java:37-38`（文档声明"resume 时跳过 SUCCESS 节点, 续跑 PENDING / FAILED 节点"）vs `DagScheduler.java:240`（`pushReady` 把 `FAILED` 与 SUCCESS/RUNNING/SKIPPED 一样直接 `continue`）。
+- 影响：对 `overall=FAILED` 的实例调 `resume()`：FAILED 节点不会被调度，下游带 `__skipped_by_failure__` 标记的节点复位后等不到 SUCCESS 上游，循环空转退出，`allReachedTerminal=false` → 再次落盘 FAILED。调用方以为"重跑失败节点"，实际得到一个静默 no-op。只有 `retry(instanceId, nodeId)` 显式重置才能续跑，但错误路径没有任何日志提示。
+- 建议：要么在 `pushReady`/`recoverInterrupted` 把 FAILED 视为可重跑（清除 error、置 PENDING），要么在 `resume()` 入口对存在 FAILED 节点的实例直接抛异常并提示改用 `retry()`。当前文档必须修正。补一条 `ResumeTest` 用例锁定所选语义。
+- 修复记录（2026-10-21，方案经两轮决策收敛为**入口硬拒绝**）：`DefaultLongTaskEngine.resume` 走 `resumeInternal(instanceId, rejectFailed=true)`，在版本/YAML 校验与取消清理之后、任何 mutate/落盘之前，对残余 FAILED 节点抛 `IllegalStateException`（零副作用，消息列出节点并指向 `retry`）；`retry` 走 `rejectFailed=false` 内部路径，保住"闭包外 FAILED 保持终态"的定向重试语义。兄弟 SKIPPED 救援改由 `retry(兄弟节点 id)` 承担（`recoverInterrupted` 本就连带复位所有带标记节点），INTEGRATION §6.3/§6.5 与 DESIGN §7.2/日志表/测试表同步改写。`DagScheduler` 类头注释与 `LongTaskEngine.resume/retry` javadoc 已与代码一致。`ResumeTest.resume_refuses_failed_nodes_and_retry_finishes_the_graph` 钉住：拒绝抛错 + store 原样 + retry 后整图 SUCCESS。
+
+**H2. `submit()`/`resume()` 对正在运行的实例无占用检查，并发双跑会覆盖在跑实例的状态**
+- 位置：`DefaultLongTaskEngine.submit:79` / `resume:124`（直接 `scheduler.run`）；`DagScheduler.persistFinal:351-372`（冲突时"以 store 最新快照重放版本基线"强制落盘）。
+- 影响：owner-JVM 假设写在注释里（`DagScheduler:40-47`），但框架入口不提供任何机制保证。第二个调度器把第一个 JVM 正在执行的 RUNNING 节点当作"已在跑"跳过（`pushReady:240`），立刻得出"无可跑节点"→ 整图 FAILED，`persistFinal` 再**刻意覆盖**并发写方的版本推进，把 RUNNING 节点改写成 SKIPPED。业务侧重复提交 / 多实例部署漏配派发层时，正常跑的任务会被判死且状态被破坏，恢复后双写更会互相打回。
+- 建议：入口做最小防御——`submit`/`resume` 时若 store 中 `overall=RUNNING` 且 `updatedAt` 在最近 N 秒内，拒绝并抛 `IllegalStateException`；或提供基于 `save(instance, expectedVersion)` 的"认领"写（原子把 PENDING/FIRST-RUN 置 RUNNING）。至少在 README/INTEGRATION 把"重复提交 = 数据破坏"写明。
+
+**H3. 节点 `timeout` 不强制执行：挂死的业务节点 = 整图永久挂死**
+- 位置：`RetryExecutor.java:74-79`（timeout 只进日志与 `NodeContext`）；`DagScheduler.awaitWorkerSignal:182-187`（60s poll 只 WARN 不超时退出）。
+- 影响：DESIGN.md:173-174 已明确这是声明性元数据、"需要超时中断由业务节点自行实现"，所以不算隐藏 bug；但运维后果是真实的：一个不返回的节点永远占 inFlight 槽位，协调线程每 60s 打一条 `noSignal` WARN，整图无终态、无告警升级路径，cancel 也只能等该节点自己检查 `cancellationRequested()`。对以"长时间任务"为定位的框架，这是最可能踩中的生产事故形态。
+- 建议：至少提供兜底开关——调度器级 `maxRunMillis` 超时后允许落 `FAILED(timeout exceeded)` 终态并放弃等待（worker 线程留 daemon）；或在 starter README 首屏提示"必须业务自带超时"。
+
+### 中
+
+**M1. `mutateAndCheckpoint` 持实例监视器锁做磁盘 IO**
+- 位置：`TaskInstance.java:116-119`；checkpoint 链路 → `JsonFileStateStore.save:114`（`synchronized` 类锁 + FileLock 最长 2s + 可选 fsync）。
+- 影响：所有并发 worker 的状态变更被最慢一次落盘串行化；NFS/慢盘上吞吐显著退化。两层锁（实例 monitor → store monitor/文件锁）目前方向一致、无反向持锁路径，暂无死锁证据，但任何新代码在 store 回调实例同步方法（如 `Snapshot.of` 改为调用同步 getter）时会引入死锁面。
+- 建议：缩小临界区——锁内只做 mutation 并拷贝出 Snapshot，落盘移到锁外；或改为"每实例单写者队列"。
+
+**M2. checkpoint 失败路径吞掉持久化异常，失败落盘依赖最后一搏**
+- 位置：`RetryExecutor.markFailed:129-132`（persistError 仅 WARN，节点保留内存态）；成功路径 `RetryExecutor:81-87`（`stateUpdates` 已写入共享 State 后 checkpoint 才抛）。
+- 影响：FAILED/error 只能靠 `persistFinal` 基线重放落盘；若该次也失败（store 持续写不进），节点在 store 侧停在 RUNNING、error 信息只剩日志——resume 时经 `recoverInterrupted` 复位重跑，业务侧若依赖 error 表做告警会漏。成功路径"状态已更新但节点终态未落"的中间态，resume 重跑后会把 putAll 再执行一遍，业务需幂等（文档未强调）。
+- 建议：`markFailed` 对 persistError 至少升级为 ERROR 级并带节点上下文；DESIGN.md 补一节"checkpoint 失败后 State 与节点状态可能不一致，节点必须幂等"。
+
+**M3. `isAlternativeUpstream` 启发式可让整图永久 FAILED**
+- 位置：`DagScheduler.java:253, 271-283`；配合 `allReachedTerminal:315-321`。
+- 影响：当 U→N、O→N 两条活跃边且 O 可达 U 时，N 不等 U。若 U 自身因条件边永远不会被 `markInactiveBranches` 置终态（其上游迟迟不落定，或 U 的另一条入边条件不满足但 U 一直 PENDING），U 既不跑也不剪 → `allReachedTerminal=false` → 整图判 FAILED，且归因不直观。另外该判定对每个待调度节点的每条上游边各跑一次 DFS（`isReachable:98-112` 为 O(V·E) 每次），大图调度是 O(V²·E) 量级。
+- 建议：把"替代上游"限定为 U 已在某条从 O 出发的活跃路径上（用活跃边做可达性，而非图结构可达）；`isReachable` 预计算传递闭包缓存。增加该场景的最小复现测试。
+
+**M4. `StateStore` 无版本 `save(instance)` 兼容路径静默失去乐观锁**
+- 位置：`StateStore.java:31, 44-46`（default 版本转发到无条件 save）。
+- 影响：第三方 store 只实现旧签名时，取消/乐观锁整套机制静默退化为 last-writer-wins，编译期与运行期都没有提示。测试用 `InMemoryStateStore` 正是这种实现。
+- 建议：把带版本 save 提为抽象方法（1.x 至少加默认实现抛 `UnsupportedOperationException` 的选项或 WARN 一次）。
+
+### 低
+
+- **L1. 重复边未校验**：`YamlGraphParser:101-131` 允许同一 `A→B` 出现两条边；`StateGraph.edge:79-84` 只返回第一条，第二条的条件被静默丢弃。建议解析期拒绝 (from,to) 重复。
+- **L2. `entry` 字段只校验不使用**：调度由"入度为 0"驱动，与 entry 无关联；无上游的孤立节点会立即并行执行。建议要么让 pushReady 从 entry 可达集出发，要么在校验里禁止 entry 之外存在零入度节点（或至少 WARN）。
+- **L3. starter 细节**：`SpringNodeRegistry` 用 **bean name 当节点 type**（约定未写在 INTEGRATION.md 显眼处），构造参数 `ObjectProvider<NodeExecutor[]>` 完全未使用；`longTaskExecutor` 用 fixed pool 却命名 maxPoolSize（无扩缩语义）；`DefaultLongTaskEngine.dispatchExecutor`（cached, daemon）无 shutdown 出口。
+- **L4. `listByStatus` 排序 NPE**：`JsonFileStateStore:271` 按 `updatedAt` 排序，手工构造/历史缺字段的快照 `updatedAt=null` 会抛 NPE 逃逸出坏文件容错循环。
+- **L5. `shortHash` 名不副实**：`RetryExecutor:138-141` 只哈希 class+message，不含栈帧，`stackHash` 字段易误导排障。
+
+## 三、做得好的点（抽查确认）
+
+- `persistFinal` 对乐观锁冲突的"重放基线 + 回带取消标记 + SUCCESS 优先于取消意图"设计有明确注释与测试（RuntimeHardeningTest 的 cancel-conflict 场景在日志里可见）。
+- worker 捕获 `Throwable`、`RejectedExecutionException` 回滚 inFlight、`awaitWorkerSignal` 有 noSignal 兜底唤醒——调度主循环没有已知的永久阻塞路径（除 H3 的节点挂死）。
+- JsonFileStateStore：tmp+ATOMIC_MOVE、可选 fsync、咨询锁失效一次性降级 WARN、折名碰撞 `requireOwner` 拒绝、坏快照包 `CorruptedStateStoreException` 且 `listByStatus` 跳过不静默。
+- SKIPPED 双轨语义（剪枝 vs 失败兜底标记）+ resume 只复位带标记节点，溯源清晰且有针对性测试。
+- dispatch 池与 node 池分离并注释了自死锁成因。
+
+## 四、测试覆盖评估
+
+通过的核心场景：取消冲突、崩溃恢复、SKIPPED 溯源、流水线调度、YAML 校验、版本兼容、JSON store 单进程语义。缺口（对应上文）：
+1. resume-on-FAILED 语义固化（H1）；
+2. 同实例并发 submit/resume 的破坏性验证（H2）；
+3. 节点挂死下的调度器行为（H3）；
+4. 替代上游 + 条件边组合导致整图 FAILED 的最小复现（M3）；
+5. `save(instance, expectedVersion)` 默认转发导致乐观锁退化（M4）。
+
+## 五、建议处理顺序
+
+1. H1（改代码或改文档 + 测试，成本低、误导面大）→ 2. H2（入口最小防御）→ 3. H3（至少文档 + 调度级兜底）→ 4. M2/M4（可观测性与 SPI 契约）→ 5. M1/M3（性能与图语义正确性）→ 6. L 级清理。
