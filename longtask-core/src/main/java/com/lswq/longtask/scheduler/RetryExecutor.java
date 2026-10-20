@@ -15,6 +15,7 @@ import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 
 import java.util.HexFormat;
+import java.util.function.Consumer;
 
 /**
  * 节点执行 + 重试封装.
@@ -46,11 +47,15 @@ public final class RetryExecutor {
      * 成功: 节点 SUCCESS + 返回 NodeResult; 失败: 抛异常, 节点已被置为 FAILED.
      */
     public NodeResult runNode(TaskInstance instance, StateGraph graph, State sharedState, String nodeId) throws Exception {
-        return runNode(instance, graph, sharedState, nodeId, () -> { });
+        return runNode(instance, graph, sharedState, nodeId, snapshot -> { });
     }
 
+    /**
+     * @param checkpoint 检查点回调, 收到本次跃迁后的不可变快照副本 (M1) —— 落盘在实例
+     *                   monitor 之外、实例 IO 串行锁之内完成, 回调不得反向持有 monitor.
+     */
     public NodeResult runNode(TaskInstance instance, StateGraph graph, State sharedState,
-                             String nodeId, Runnable checkpoint) throws Exception {
+                              String nodeId, Consumer<TaskInstance> checkpoint) throws Exception {
         GraphNode node = graph.node(nodeId);
         RetryPolicy policy = node.retry();
         int maxAttempts = policy.maxAttempts();
@@ -140,7 +145,7 @@ public final class RetryExecutor {
     }
 
     private void markFailed(TaskInstance instance, String nodeId, int attempt, Throwable e,
-                            long durationMs, Runnable checkpoint) {
+                            long durationMs, Consumer<TaskInstance> checkpoint) {
         markFailed(instance, nodeId, attempt, e, durationMs, checkpoint,
                 e.getClass().getSimpleName() + ": " + e.getMessage());
     }
@@ -150,7 +155,7 @@ public final class RetryExecutor {
      *                  "检查点落盘失败" 与业务失败区分开.
      */
     private void markFailed(TaskInstance instance, String nodeId, int attempt, Throwable e,
-                            long durationMs, Runnable checkpoint, String errorText) {
+                            long durationMs, Consumer<TaskInstance> checkpoint, String errorText) {
         String stackHash = shortHash(e);
         try {
             instance.mutateAndCheckpoint(() -> {

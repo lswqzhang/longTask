@@ -165,7 +165,7 @@ public final class DagScheduler {
                         Thread.interrupted();
                         try {
                             retryExecutor.runNode(instance, graph, instance.state(), node.id(),
-                                    () -> persistGuarded(instance, h));
+                                    snapshot -> persistGuarded(instance, h, snapshot));
                             if (!failed.get() && !h.abandoned.get()) {
                                 markInactiveBranches(instance, graph);
                                 pushReady(instance, graph, ready, scheduled);
@@ -284,7 +284,7 @@ public final class DagScheduler {
             instance.mutateAndCheckpoint(() -> {
                 instance.setError(h.nodeId, cause);
                 instance.setNodeStatus(h.nodeId, NodeStatus.FAILED);
-            }, () -> persistCheckpoint(instance));
+            }, snapshot -> persistCheckpoint(instance, snapshot));
         } catch (RuntimeException persistError) {
             // M2: 协调线程是全图唯一的收敛路径, 单次落盘失败不得把它炸掉 ——
             // 判弃已在内存生效 (abandoned + FAILED), 磁盘终态由 persistFinal 兜底.
@@ -324,13 +324,14 @@ public final class DagScheduler {
      * worker 侧检查点 (H3): 被放弃的节点拒绝任何后续落盘 (含"超时后才跑完"的 SUCCESS 回写),
      * 每次通过检查的跃迁同时刷新本 attempt 的截止期 (心跳) —— 超时按 attempt 计,
      * 重试不会让第二个 attempt 出生在过期截止期之下.
+     * M1: 本回调收到的是 monitor 内拷贝的快照副本, 落盘已在实例 monitor 之外进行.
      */
-    private void persistGuarded(TaskInstance instance, NodeHandle h) {
+    private void persistGuarded(TaskInstance instance, NodeHandle h, TaskInstance snapshot) {
         if (h.abandoned.get()) {
             throw new NodeAbandonedException(instance.instanceId(), h.nodeId, h.timeoutMillis);
         }
         h.touchDeadline();
-        persistCheckpoint(instance);
+        persistCheckpoint(instance, snapshot);
     }
 
     /** per-run 在途节点句柄. 字段全 volatile: 协调线程与 worker 线程各自读写. */
@@ -373,19 +374,21 @@ public final class DagScheduler {
     private void claimOwner(TaskInstance instance, String claimToken) {
         instance.setOwnerToken(claimToken);
         instance.setOverall(NodeStatus.RUNNING);
-        try {
-            store.save(instance, instance.loadedVersion());
-            instance.setLoadedVersion(instance.version());
-        } catch (com.lswq.longtask.api.exception.OptimisticLockException e) {
-            TaskInstance latest = store.load(instance.instanceId()).orElse(null);
-            if (latest != null && ReservedKeys.CANCELLED_BY_USER.equals(latest.errorOf(ReservedKeys.CANCEL))) {
-                throw new com.lswq.longtask.api.exception.TaskCancelledException(instance.instanceId(), "*");
+        instance.runExclusiveIo(() -> {
+            try {
+                store.save(instance, instance.loadedVersion());
+                instance.setLoadedVersion(instance.version());
+            } catch (com.lswq.longtask.api.exception.OptimisticLockException e) {
+                TaskInstance latest = store.load(instance.instanceId()).orElse(null);
+                if (latest != null && ReservedKeys.CANCELLED_BY_USER.equals(latest.errorOf(ReservedKeys.CANCEL))) {
+                    throw new com.lswq.longtask.api.exception.TaskCancelledException(instance.instanceId(), "*");
+                }
+                log.warn("graph.claimConflict instanceId={} expectedVersion={} actualVersion={} "
+                                + "-- another writer holds this instance; refusing to dispatch any node",
+                        instance.instanceId(), e.expectedVersion(), e.actualVersion());
+                throw e;
             }
-            log.warn("graph.claimConflict instanceId={} expectedVersion={} actualVersion={} "
-                            + "-- another writer holds this instance; refusing to dispatch any node",
-                    instance.instanceId(), e.expectedVersion(), e.actualVersion());
-            throw e;
-        }
+        });
         if (!store.supportsVersionedSave() && VERSIONLESS_WARNED.compareAndSet(false, true)) {
             log.warn("graph.versionlessStore -- StateStore 未实现带版本写 (save(instance, v) 走默认转发): "
                     + "owner 认领与取消传播的乐观锁防御全部失效, 集群/多 engine 场景必须由业务侧保证单 JVM 拥有");
@@ -552,7 +555,7 @@ public final class DagScheduler {
     }
 
     private void persist(TaskInstance instance) {
-        instance.mutateAndCheckpoint(() -> { }, () -> persistCheckpoint(instance));
+        instance.mutateAndCheckpoint(() -> { }, snapshot -> persistCheckpoint(instance, snapshot));
     }
 
     /**
@@ -563,52 +566,56 @@ public final class DagScheduler {
      * H2: 该前提现在可验证 —— 每次 run 以随机 ownerToken 认领实例 (见 {@link #claimOwner}),
      * 冲突快照里 holder 是别人的 token 时说明所有权已被 takeover, 终态写入必须放弃并原样抛出,
      * 否则会把接管者正在跑的进度覆盖成上一任的过期终态.
+     * M1: 整个终态写在本实例 ioMutex 下执行 —— 与任何检查点落盘严格互斥,
+     * 收尾写不再与在途检查点的写盘交错.
      */
     private void persistFinal(TaskInstance instance, String claimToken) {
-        com.lswq.longtask.api.exception.OptimisticLockException lastConflict = null;
-        for (int attempt = 1; attempt <= 5; attempt++) {
-            try {
-                store.save(instance, instance.loadedVersion());
-                instance.setLoadedVersion(instance.version());
-                return;
-            } catch (com.lswq.longtask.api.exception.OptimisticLockException e) {
-                lastConflict = e;
-                TaskInstance latest = store.load(instance.instanceId()).orElse(null);
-                if (latest == null) {
-                    throw e;
+        instance.runExclusiveIo(() -> {
+            com.lswq.longtask.api.exception.OptimisticLockException lastConflict = null;
+            for (int attempt = 1; attempt <= 5; attempt++) {
+                try {
+                    store.save(instance, instance.loadedVersion());
+                    instance.setLoadedVersion(instance.version());
+                    return;
+                } catch (com.lswq.longtask.api.exception.OptimisticLockException e) {
+                    lastConflict = e;
+                    TaskInstance latest = store.load(instance.instanceId()).orElse(null);
+                    if (latest == null) {
+                        throw e;
+                    }
+                    String holder = latest.ownerToken();
+                    if (holder != null && !holder.equals(claimToken)) {
+                        log.warn("graph.finalClaimLost instanceId={} expectedVersion={} actualVersion={} "
+                                        + "-- ownership taken by another scheduler; abandoning terminal write",
+                                instance.instanceId(), e.expectedVersion(), e.actualVersion());
+                        throw e;
+                    }
+                    // 整图已跑完 (SUCCESS) 时不采纳取消标记: 实际执行结果优先于取消意图.
+                    if (instance.overall() != NodeStatus.SUCCESS
+                            && ReservedKeys.CANCELLED_BY_USER.equals(latest.errorOf(ReservedKeys.CANCEL))) {
+                        instance.setError(ReservedKeys.CANCEL, ReservedKeys.CANCELLED_BY_USER);
+                    }
+                    log.warn("graph.finalCheckpointConflict instanceId={} attempt={} expectedVersion={} actualVersion={}",
+                            instance.instanceId(), attempt, e.expectedVersion(), e.actualVersion());
+                    instance.setLoadedVersion(latest.version());
                 }
-                String holder = latest.ownerToken();
-                if (holder != null && !holder.equals(claimToken)) {
-                    log.warn("graph.finalClaimLost instanceId={} expectedVersion={} actualVersion={} "
-                                    + "-- ownership taken by another scheduler; abandoning terminal write",
-                            instance.instanceId(), e.expectedVersion(), e.actualVersion());
-                    throw e;
-                }
-                // 整图已跑完 (SUCCESS) 时不采纳取消标记: 实际执行结果优先于取消意图.
-                if (instance.overall() != NodeStatus.SUCCESS
-                        && ReservedKeys.CANCELLED_BY_USER.equals(latest.errorOf(ReservedKeys.CANCEL))) {
-                    instance.setError(ReservedKeys.CANCEL, ReservedKeys.CANCELLED_BY_USER);
-                }
-                log.warn("graph.finalCheckpointConflict instanceId={} attempt={} expectedVersion={} actualVersion={}",
-                        instance.instanceId(), attempt, e.expectedVersion(), e.actualVersion());
-                instance.setLoadedVersion(latest.version());
             }
-        }
-        throw lastConflict;
+            throw lastConflict;
+        });
     }
 
     /**
-     * 单次检查点写入. 若遇乐观锁冲突 (跨进程取消或并发节点导致的版本不一致),
-     * 重新加载检查取消标记: 已取消则抛 {@link com.lswq.longtask.api.exception.TaskCancelledException}
+     * 单次检查点写入 (M1: 写的是 monitor 内拷贝的快照副本, 本方法在实例 ioMutex 下执行).
+     * expectedVersion 是最近一次成功落盘的版本; 检查点之间其他节点造成的版本增量随同一个
+     * 快照一起落盘, 基线推进一律用**快照自身的版本** (不得读活实例 —— IO 期间可能有并发 touch).
+     * 若遇乐观锁冲突 (跨进程取消或并发写), 重新加载检查取消标记: 已取消则抛
+     * {@link com.lswq.longtask.api.exception.TaskCancelledException}
      * 让 {@link RetryExecutor} 不再做后续 checkpoint 与重试; 否则向上传播, 由调用方决策.
      */
-    private void persistCheckpoint(TaskInstance instance) {
+    private void persistCheckpoint(TaskInstance instance, TaskInstance snapshot) {
         try {
-            // 集群下使用带版本号的 save, 由 StateStore 实现负责 WHERE-version 校验.
-            // expectedVersion 是最近一次成功落盘的版本；检查点之间其他节点造成的版本增量
-            // 会随同一个实例快照一起落盘，并由本次成功保存统一推进基线。
-            store.save(instance, instance.loadedVersion());
-            instance.setLoadedVersion(instance.version());
+            store.save(snapshot, instance.loadedVersion());
+            instance.setLoadedVersion(snapshot.version());
         } catch (com.lswq.longtask.api.exception.OptimisticLockException e) {
             if (isCancelMarker(instance.instanceId())) {
                 throw new com.lswq.longtask.api.exception.TaskCancelledException(instance.instanceId(), "*");

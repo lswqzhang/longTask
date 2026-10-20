@@ -5,6 +5,8 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 /**
  * 一次流程执行的运行态.
@@ -43,6 +45,13 @@ public final class TaskInstance {
      * 旧快照无此字段时为 {@code null}, 收尾检查按"无法判定"降级为既有的重放行为.
      */
     private String ownerToken;
+
+    /**
+     * 实例级 IO 串行锁 (M1). 临界区分三段: monitor 只做 mutation + {@link #copy()} 出快照,
+     * 落盘在 monitor 外、本锁内完成 —— 慢盘 (FileLock/fsync) 不再卡住其他节点的状态跃迁.
+     * 锁序恒定: monitor → (释放) → ioMutex → store 内部锁; 任何路径不得反向持锁.
+     */
+    private final transient ReentrantLock ioMutex = new ReentrantLock(true);
 
     public TaskInstance() {}
 
@@ -115,21 +124,77 @@ public final class TaskInstance {
     public void setVersion(long v) { this.version = v; }
 
     /** 加载时持久化的版本号. 详见 {@link #loadedVersion} 字段说明. */
-    public long loadedVersion() { return loadedVersion; }
+    public synchronized long loadedVersion() { return loadedVersion; }
 
     /**
-     * 在实例锁内完成一次状态修改和紧随其后的检查点写入，避免并发节点交错产生不一致快照.
+     * 一次"跃迁 + 检查点" (M1 三段式): monitor 内完成 mutation 并 {@link #copy()} 出不可变
+     * 快照; 随后**释放 monitor**, 在 {@link #ioMutex} 下把快照交给 checkpoint 回调落盘.
+     * 回调收到的是快照副本 —— store 只见副本, 不再回调活实例 (死锁面消除), 落盘期间其他
+     * 节点的状态跃迁不被本实例的慢 IO 卡住.
+     *
+     * <p>乱序守卫: 快照在 monitor 内拷贝、落盘在 ioMutex 内排队, 线程可能在两段之间被调度
+     * 推迟, 导致旧快照后到. 由于所有 mutation 都经 monitor 串行、快照为全量嵌套超集,
+     * "版本 ≤ 已落基线"的旧快照内容必已被更新快照包含, 直接跳过、不做落盘.</p>
      */
-    public synchronized void mutateAndCheckpoint(Runnable mutation, Runnable checkpoint) {
-        mutation.run();
-        checkpoint.run();
+    public void mutateAndCheckpoint(Runnable mutation, Consumer<TaskInstance> checkpoint) {
+        TaskInstance snapshot;
+        synchronized (this) {
+            mutation.run();
+            snapshot = copyLocked();
+        }
+        ioMutex.lock();
+        try {
+            if (snapshot.version() <= loadedVersion()) {
+                return; // 过期快照: 其全部 mutation 已随更新的副本落盘, 写入只会造成版本倒退
+            }
+            checkpoint.accept(snapshot);
+        } finally {
+            ioMutex.unlock();
+        }
+    }
+
+    /**
+     * 在 {@link #ioMutex} 下执行一段与检查点落盘互斥的存储交互 (M1): 供调度器的
+     * owner 认领写与终态 {@code persistFinal} 使用, 确保任何时刻对本实例只有一路写盘.
+     */
+    public void runExclusiveIo(Runnable io) {
+        ioMutex.lock();
+        try {
+            io.run();
+        } finally {
+            ioMutex.unlock();
+        }
+    }
+
+    /** 当前状态的全量深拷贝 (含 State / ownerToken / 版本), 供检查点落盘与测试 store 使用. */
+    public synchronized TaskInstance copy() {
+        return copyLocked();
+    }
+
+    /** 仅在持有 monitor 时调用: setter 会 {@code touch()}, 版本对齐必须最后做. */
+    private TaskInstance copyLocked() {
+        TaskInstance dst = new TaskInstance(instanceId, graphId, graphVersion, yamlHash);
+        dst.setYamlPath(yamlPath);
+        nodeStatusMap.forEach((k, v) -> dst.setNodeStatus(k, v));
+        dst.setState(new State(state.snapshot()));
+        nodeAttempts.forEach((k, v) -> dst.setAttempts(k, v));
+        nodeErrors.forEach((k, v) -> dst.setError(k, v));
+        dst.setOverall(overall);
+        dst.setCreatedAt(createdAt);
+        dst.setUpdatedAt(updatedAt);
+        // ownerToken 走 setter (touch 自增), 必须在 setVersion 覆盖之前写入.
+        dst.setOwnerToken(ownerToken);
+        dst.setVersion(version);
+        // 读侧游标不随快照传播: 反序列化瞬间一律对齐到已落盘 version (与 store 侧 copy 同规则).
+        dst.setLoadedVersion(version);
+        return dst;
     }
 
     /**
      * 设置 loadedVersion. 仅供反序列化或框架在每次 {@code persist} 成功后调用.
      * 不触发 {@link #touch()}.
      */
-    public void setLoadedVersion(long v) { this.loadedVersion = v; }
+    public synchronized void setLoadedVersion(long v) { this.loadedVersion = v; }
 
     /** owner 认领令牌, 详见 {@link #ownerToken} 字段说明. */
     public String ownerToken() { return ownerToken; }

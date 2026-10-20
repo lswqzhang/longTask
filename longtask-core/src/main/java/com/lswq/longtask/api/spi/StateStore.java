@@ -19,6 +19,12 @@ import java.util.Optional;
  * {@code UPDATE ... WHERE instance_id = ? AND version = ?} 形式的条件更新;
  * 行受影响为 0 时抛 {@link OptimisticLockException}.
  *
+ * <h2>入参生命周期 (M1)</h2>
+ *
+ * 检查点路径传入的是 {@link TaskInstance#copy()} 出的不可变快照副本 (DESIGN §4.8):
+ * 可安全锁外读取, 但不得持有引用跨调用使用、不得向入参写回; owner 认领与终态收尾
+ * 仍传运行中的实例对象 (在实例 IO 串行锁内). 按"用完即弃"处理对两种形态总是正确的.
+ *
  * <p>默认实现 {@link #save(TaskInstance, long)} 转发到 {@link #save(TaskInstance)},
  * 不提供乐观锁保护 — 仅适用于单进程测试场景.</p>
  */
