@@ -26,7 +26,7 @@
 1. [模块结构](#1-模块结构)
 2. [Demo 流程 DAG（flow.yaml）](#2-demo-流程-dagflowyaml)
 3. [节点状态与转移](#3-节点状态与转移)
-4. [引擎执行循环](#4-引擎执行循环)（含条件路由、乐观锁、协作式取消、超时强制执行、检查点失败语义）
+4. [引擎执行循环](#4-引擎执行循环)（含条件路由、乐观锁、协作式取消、超时强制执行、检查点失败语义、临界区与写序）
 5. [SPI 契约](#5-spi-契约)
 6. [重试与退避](#6-重试与退避)
 7. [持久化与恢复](#7-持久化与恢复)
@@ -261,9 +261,9 @@ runManaged():
            登记 NodeHandle → executor.submit(worker)（先 Thread.interrupted() 清残留中断标记）
              RejectedExecutionException（池已 shutdown）→ 撤句柄、failed=true、
                  ERROR graph.submitRejected、停止派发
-           worker：retryExecutor.runNode(..., checkpoint = persistGuarded(handle))
+           worker：retryExecutor.runNode(..., checkpoint = (snapshot) -> persistGuarded(handle, snapshot))
              （persistGuarded：已放弃 → 抛 NodeAbandonedException 拒写；否则刷新本 attempt
-               截止期(心跳) 再 persistCheckpoint）
+               截止期(心跳) 再 persistCheckpoint(instance, snapshot) —— 落盘写的是快照副本 (M1, §4.8)）
              成功 → markInactiveBranches()   // 条件边剪枝
                     pushReady()              // 下游入队（failed 或本句柄已放弃则跳过）
              任何 Throwable（含 Error）→ failed.set(true)；ERROR graph.nodeFailure
@@ -304,21 +304,21 @@ worker 捕获的是 `Throwable` 而不是 `Exception`：节点抛 `Error`（`NoC
 ```text
 claimOwner(instance, claimToken)   // runManaged 派发任何节点之前的"认领写" (H2)
   instance.setOwnerToken(claimToken); overall = RUNNING
-  store.save(instance, loadedVersion) 成功 → 推进基线
+  （ioMutex 下）store.save(instance, loadedVersion) 成功 → 推进基线
   OptimisticLockException →
       store 最新快照带 __cancel__ → throw TaskCancelledException（被取消的实例不该以 OLE 面目出现）
       否则 WARN graph.claimConflict + 原样上抛（后到的调度器一个节点都不派发）
   store.supportsVersionedSave() == false → 一次性 WARN graph.versionlessStore（认领防御整体失效）
 
-persist(instance) → TaskInstance.mutateAndCheckpoint(noop, persistCheckpoint)
-persistCheckpoint():
-  store.save(instance, instance.loadedVersion())     // 期望版本 = 上次成功落盘的版本
-  成功 → instance.setLoadedVersion(instance.version())
+persist(instance) → TaskInstance.mutateAndCheckpoint(noop, snapshot -> persistCheckpoint(instance, snapshot))
+persistCheckpoint(instance, snapshot):                     // 在实例 ioMutex 下执行 (M1, §4.8)
+  store.save(snapshot, instance.loadedVersion())           // 写快照副本; 期望版本 = 上次成功落盘的版本
+  成功 → instance.setLoadedVersion(snapshot.version())     // 基线只推进到"真正落盘的内容"版本
   OptimisticLockException →
       isCancelMarker(instanceId)?  → throw TaskCancelledException
       否                            → 原样上抛（不吞掉并发冲突）
 
-persistFinal(instance, claimToken)   // runManaged 的收尾检查点, 预算 5 次
+persistFinal(instance, claimToken)   // runManaged 的收尾检查点, 预算 5 次; 整体在 ioMutex 下
   store.save(instance, loadedVersion) 成功 → 推进基线并返回
   OptimisticLockException → 读 store 最新快照;
       holder (= latest.ownerToken()) 非空且 ≠ claimToken
@@ -330,15 +330,15 @@ persistFinal(instance, claimToken)   // runManaged 的收尾检查点, 预算 5 
 
 - **owner 认领与落盘权 (H2)**："per-JVM 独占调度"此前只是文档假设，双调度器抢同一实例时靠检查点撞锁碰运气，且 `persistFinal` 无条件重放基线 —— 被 takeover 的旧 owner 收尾时会把接管者正在跑的进度覆盖成自己的过期终态。现在每次 `run` 派发前以 per-run 随机 `ownerToken` 做认领写（撞锁即拒绝派发任何节点），终态落盘撞锁时回查最新快照的 holder：是外人就放弃终态写并上抛（`graph.finalClaimLost`）。崩溃接管天然通过：无人推进版本，新 owner 认领成功并把死 token 换掉。取消重放路径不受影响：`cancel()` 是 load→mutate→save，快照里携带的仍是运行中 owner 的 token，holder==self，重放照旧。注意防御成立的前提是 store 做真实版本校验并**回传 ownerToken 字段**；`supportsVersionedSave()` 默认 `false` 的 store 只能享受单 JVM 保护，框架打一次性 `graph.versionlessStore` WARN。`OwnerClaimTest` 四条钉住认领拒绝、takeover 后放弃终态写、死 token 接管、串行重入。
 - **收尾为什么单独走一条路径**：`runManaged` 最后一次落盘已经"没有后续动作需要被取消拦住"。此前它复用 `persistCheckpoint`，于是 `cancel()` 的版本写抢占终态检查点后，框架抛出 `TaskCancelledException`，终态一个字节都没落盘 —— 取消过的实例在 store 里永远停在 `a=RUNNING`，而 `submit` 以裸异常收尾（与 `TaskInstance submit(...)` 的契约和"软取消"文档都不符）。现在终态检查点冲突时重放基线并落盘，`submit`/`resume` 返回 `overall=FAILED` 的实例。
-- `TaskInstance.mutateAndCheckpoint(Runnable mutation, Runnable checkpoint)` 是 `synchronized` 的：把"改状态"和"落盘"锁在同一把实例锁内，保证并行节点不会交错写出脏快照。
-- 版本基线只跟随**落盘成功**：`mutateAndCheckpoint(mutation, checkpoint)` 里 `mutation` 的 `touch()` 一定发生在 `checkpoint` 之前，落盘成功后立刻 `setLoadedVersion(version)`，因此 `loadedVersion` 永远等于最后一次落盘的版本；一旦在某次写盘之后又自增了版本却不重放基线，下一次带版本写必然自撞乐观锁（`persistFinal` 每次重试前把基线重放到 store 最新落盘版本，就是为了守住这条）。纯内存的批量改写（如 `markUnreachedAsSkipped` 循环）不在循环内落盘，统一由收尾 `persistFinal()` 写一次。
-- `RetryExecutor` 的每次状态跃迁（RUNNING / SUCCESS / FAILED）都通过它并携带 `() -> persist(instance)` 回调，因此检查点总是紧跟状态变更。
+- `TaskInstance.mutateAndCheckpoint(Runnable mutation, Consumer<TaskInstance> checkpoint)` 是三段式的（M1，§4.8）：实例 monitor 内做 `mutation` 并拷贝出不可变快照 → **释放 monitor** → 在实例 `ioMutex` 内把快照交给 `checkpoint` 落盘。并行节点不会交错写脏快照的性质保留（快照本身就是不可变全量副本），但慢盘 IO 不再卡住其他节点的状态跃迁。
+- 版本基线只跟随**落盘成功**：`mutation` 的 `touch()` 一定发生在快照拷贝之前，落盘成功后立刻 `setLoadedVersion(snapshot.version())` —— 基线推进用的是**快照自身的版本**而非活实例版本（IO 期间可能有并发 `touch()`，读活版本会把基线推过头，下一次带版本写自撞乐观锁）。一旦某次写盘之后版本又自增却不重放基线，下次写必自撞（`persistFinal` 每次重试前把基线重放到 store 最新落盘版本，就是为了守住这条）。纯内存的批量改写（如 `markUnreachedAsSkipped` 循环）不在循环内落盘，统一由收尾 `persistFinal()` 写一次。
+- `RetryExecutor` 的每次状态跃迁（RUNNING / SUCCESS / FAILED）都通过它并携带 `snapshot -> persistGuarded(handle, snapshot)` 回调，因此检查点总是紧跟状态变更。
 - 取消是**协作式**的：`cancel()` 往共享 store 写 `overall=FAILED` + `errorOf("__cancel__")="cancelled by user"`，运行中的 JVM 在三个点感知 —— `RetryExecutor.runNode` 每次尝试开始前查 `CancellationRegistry.isCancelled`，`persistCheckpoint` 冲突时回查 store，`NodeContext.cancellationRequested()` 暴露给业务节点自查。重试次数、跨 JVM 生效方式与 owner-only 约束见 §11。
 - `CancellationRegistry` 是单 JVM 的 `instanceId → BooleanSupplier` 表，**只由 `DagScheduler.run` 在入口注册探测、`finally` 清理**；`cancel()` 不再往表里注册。静态表按 instanceId 累积且没有 TTL，取消一个本 JVM 并未在跑的实例若也注册探测，条目就永远无人清理（表随取消次数无界增长），而这份探测与调度器入口的完全等价，删掉不改变任何行为。`RuntimeHardeningTest.cancel_on_idle_instance_leaves_no_cancellation_registry_entry` 钉住取消后 `isCancelled` 仍为 `false`。
 
 关键不变量：
 
-- 每个节点的 `statusOf` 变化都伴随一次 `persist()`（且二者在 `mutateAndCheckpoint` 的实例锁内原子完成），崩溃后可从任意中间状态恢复；整图终态由 `persistFinal()` 落盘。
+- 每个节点的 `statusOf` 变化都伴随一次检查点落盘（mutation 与快照拷贝在 monitor 内原子完成，落盘在实例 `ioMutex` 内串行，§4.8），崩溃后可从任意中间状态恢复；整图终态由 `persistFinal()` 落盘。
 - 节点从 RUNNING → SUCCESS 后才把下游推入 ready；RUNNING → FAILED 后只置 `failed` 标志，由主循环把后续节点标 SKIPPED。
 - `pushReady()` 跳过已是 `SUCCESS / RUNNING / SKIPPED / FAILED` 的节点，且用 `scheduled` 集合去重，因此 `resume()` 只会跑 `PENDING` 节点，同一节点不会被重复入队。
 - 终态判定只看 `allReachedTerminal`（SUCCESS/SKIPPED），因此条件路由裁剪掉的分支不影响整图成功。
@@ -409,6 +409,31 @@ worker 侧 (RetryExecutor):
 取消语义不受影响：检查点检出取消标记照旧转 `TaskCancelledException`，不做 persist 归因。
 `CheckpointPersistFailure` 是 `RetryExecutor` 的包内私有包装，只用于把成功路径从外层"业务失败"归因链里摘出来，不对业务代码暴露。
 
+### 4.8 临界区与写序（M1）
+
+旧实现把"改状态 + 落盘"整段锁在实例 monitor 里（`mutateAndCheckpoint` 是 `synchronized`）：`JsonFileStateStore.save` 内部还有 store 类锁 + sidecar FileLock（最长等 2s）+ 可选 fsync，慢盘时**所有并发 worker 的每一次状态跃迁**（哪怕只是自己节点的 `setAttempts`）都被最慢一次落盘卡住；且"实例 monitor → store 锁"的嵌套意味着任何新代码让 store 回调实例同步方法（如 `Snapshot.of` 改调同步 getter）就会引入死锁面。
+
+现在临界区分三段，锁序恒定 `monitor →（释放）→ ioMutex → store 内部锁`，任何路径不得反向：
+
+```text
+mutateAndCheckpoint(mutation, checkpoint):
+  synchronized (monitor):            // 短临界区
+    mutation.run()                   //   跃迁（touch 自增）
+    snapshot = copyLocked()          //   全量深拷贝（含 State/ownerToken/版本），不可变
+  ioMutex.lock():                    // 公平 ReentrantLock，实例级 IO 串行
+    if snapshot.version() <= loadedVersion(): return   // 乱序守卫（下述）
+    checkpoint.accept(snapshot)      //   落盘在 monitor 外：store 只见副本，死锁面消除
+  finally ioMutex.unlock()
+```
+
+三个设计要点：
+
+- **为什么必须串行而不是并发写**：快照在 monitor 内拷贝，落盘排队时线程可能在"拷贝后、抢锁前"被调度推迟，导致**旧快照后到**。所有 mutation 经 monitor 串行、快照为全量嵌套超集（后拷贝必含前拷贝的全部跃迁），所以"版本 ≤ 已落基线"的旧快照内容必已被盘上新版本包含——直接跳过即可；跳过同时杜绝最危险形态：旧版本写回造成**版本倒退覆盖**。`M1IoDecouplingTest.stale_snapshot_is_skipped_without_writing` 钉住。
+- **基线推进用 `snapshot.version()`，不得读活实例**：monitor 释放后 IO 期间其他节点还在 `touch()`，`setLoadedVersion(instance.version())` 会把基线推过头（超过盘上实际内容），下一次带版本写必自撞乐观锁。这是三段式改造中最容易埋下的新 bug。
+- **收尾写同锁互斥**：`claimOwner` 与 `persistFinal` 整体经 `runExclusiveIo` 在同一 `ioMutex` 下执行——认领写、终态写与任何检查点落盘严格串行，顺带收掉了 H3 记录过的"persistFinal 与在途检查点写盘交错"的窗口（僵尸 mutation 翻内存态的窗口仍如 §4.6 所述，由 `reassertAbandoned` 守）。
+
+收益边界（如实）：store 内部本就串行，本次只解除实例 monitor 被 IO 占住——慢盘/FileLock 争用下节点跃迁与业务执行不再互卡，死锁面消除；`fsync` 与文件锁的**吞吐上限不变**。行为差异证据：`M1IoDecouplingTest.mutations_proceed_while_checkpoint_io_blocks`（检查点卡在 IO 时另一跃迁毫秒级返回；旧实现会卡到 IO 结束）。SPI 口径变化：检查点路径 store 收到的是**快照副本**而非活实例，自定义 `StateStore` 不得对入参做持有/回写（见 §5 与 INTEGRATION §8.1）。
+
 ---
 
 ## 5. SPI 契约
@@ -424,6 +449,7 @@ worker 侧 (RetryExecutor):
 集群契约（`StateStore` 的 javadoc 已固化）：一个 `TaskInstance` 在任一时刻由单个 JVM 全权执行，跨 JVM 只通过共享 store 协调。
 要参与集群，实现方必须覆盖 `save(instance, expectedVersion)` 并使用 `UPDATE ... WHERE instance_id = ? AND version = ?` 形式的条件更新，
 影响行数为 0 时抛 `OptimisticLockException`；只实现无版本 `save` 的 store 等同于放弃乐观锁保护，仅适用于单进程。
+M1 起检查点路径传入的是**不可变快照副本**（`TaskInstance.copy()` 产物，落盘在实例 monitor 外进行，§4.8）：实现不得持有入参引用、不得回调活实例或向入参写回数据；`claimOwner`/`persistFinal` 仍传运行中的实例对象，两种形态的字段内容规则一致。
 
 ---
 
@@ -600,6 +626,7 @@ resumeInternal(id, rejectFailed=false)   // 复用恢复 + 调度循环，绕过
 | `RuntimeHardeningTest` | 12 例：`retry` 重置目标及传递下游；条件边只激活匹配分支（`pass=SUCCESS`/`fail=SKIPPED`）；并行检查点落盘仍有效且 attempts 可见；同版本但 YAML 变更后 `resume` 被拒；遗留 `RUNNING` 被 `resume` 归一为 PENDING 后续跑（篡改快照后必须 `store.save` 才生效）；取消在节点安全检查点生效（`overall=FAILED`、下游 `SKIPPED`、`__cancel__` 标记）；取消空闲实例后 `CancellationRegistry.isCancelled` 仍为 `false`（静态表不泄漏）；节点抛 `Error` 后该节点 `FAILED` + `nodeErrors` 有文本、下游 `SKIPPED`、整图 `FAILED`；`submit`/`resume` 原样抛 `IncompatibleGraphVersionException`、`IllegalStateException`（不再裹 `RuntimeException`）；无取消标记的乐观锁冲突原样上抛 `OptimisticLockException`；终态检查点重放有 5 次预算（用尽后上抛，不会无限重试）；取消与冲突争抢下终态仍落盘（store 里不留 `RUNNING`、`__cancel__` 可见）。 |
 | `OwnerClaimTest` | 4 例（H2 owner 认领）：认领写撞锁时零节点派发、零快照落盘；运行中被 takeover（外部改写 `ownerToken` 并推进版本）后终态写被放弃（`graph.finalClaimLost`）且 `submit` 上抛 `OptimisticLockException`、磁盘保留接管者状态；遗留死 `ownerToken` 的崩溃快照可被 `resume` 认领接管并换新 token 跑完；串行重复 `submit` 认领不自撞、幂等返回 SUCCESS（每次换新 token、不重跑节点）。 |
 | `CheckpointFailureTest` | 4 例（M2 检查点落盘失败）：用谓词化 FlakyStore（命中快照形态时模拟 IO 抛错）钉住——业务 FAILED 检查点写不进时 persistFinal 兜底落全终态与 error；成功路径检查点写不进时判 FAILED 且文案带 `CheckpointPersistException` 归因、`stateUpdates` 已随终态落盘（幂等硬依据）；协调线程判弃落盘失败只降级不卡死、整图照常收敛；persistFinal 也失败时磁盘滞留 RUNNING 且异常原样上抛。 |
+| `M1IoDecouplingTest` | 3 例（M1 临界区与写序）：检查点卡在 IO 期间另一线程的状态跃迁毫秒级返回（monitor 已释放的直接证据）且回调收到隔离的快照副本；版本 ≤ 已落基线的过期快照被跳过、不落盘但 mutation 照常生效；双根并发图在随机抖动 store 下，落盘版本序列严格递增、终态正确。 |
 | `TimeoutEnforcementTest` | 4 例（H3 超时强制）：可中断节点在 `timeout+grace` 内经 interrupt 走常规 FAILED（error 为 `InterruptedException` 文本）；吞中断僵尸节点在 `500ms+2s` 窗口内判弃、`submit` 收敛 FAILED（磁盘 error 含 `TimeoutException/abandoned`），僵尸放行后迟到 SUCCESS 被拒——store 版本与终态纹丝不动；心跳按 attempt 刷新使 3×400ms 重试在 `timeout: 700` 下正常跑满 3 次并 SUCCESS；`timeout-enforcement=false` 时 1.3s 慢节点（声明 500ms）不受任何裁决照常 SUCCESS。 |
 | `SkippedProvenanceTest` | 4 例：兄弟分支因上游失败被标 `__skipped_by_failure__` 后，`retry(失败节点)` 能把它救回并跑到 SUCCESS（标记随快照落盘，换 JVM 同样可辨）；条件边剪枝产生的 SKIPPED **不**被 `resume` 复活；取消后 `resume` 重跑从未执行的节点；只重试下游且上游仍 FAILED 时实例停在 PENDING、不留过期的跳过声明。 |
 | `JsonFileStoreEngineTest` | 2 例：把引擎接到生产 `JsonFileStateStore` 上跑（此前引擎级零覆盖）—— 软取消返回 `FAILED` 实例且磁盘上不留 `RUNNING`；崩溃态（节点停在 `RUNNING`）从文件快照 `resume` 后跑完且不留 `RUNNING`。 |
@@ -706,7 +733,7 @@ record NodeContext(
 | 实例所有权 | 假定单个 `TaskInstance` 从开始到结束由**同一 JVM** 负责（`DagScheduler`/`RetryExecutor` 均为 per-JVM），跨 JVM 不协调 | 保证同一时刻只有一个 JVM 调用引擎接口 |
 | 写冲突 | `claimOwner`（派发前认领写）与 `persistCheckpoint` 用 `save(instance, loadedVersion)`，冲突抛 `OptimisticLockException` 且**不吞**；整图收尾的 `persistFinal` 例外：holder 是他人 token 直接放弃落盘上抛（`graph.finalClaimLost`），否则重放基线后最多再试 5 次（§4.4） | 自建 store 必须实现带 `expectedVersion` 的条件更新（`UPDATE ... WHERE version = ?`，影响 0 行即抛），否则等于放弃保护；还须把 `ownerToken` 字段随快照往返存回，并把 `supportsVersionedSave()` 覆盖为 `true` |
 | 冲突处置 | 运行中检查点**不自动重试**；`cancel()`（5 次，退避 `50ms × attempt`）与终态检查点（5 次重放）是仅有的两处 | 其余冲突自行决策：重新派发 / 业务侧重试 `submit` / 放弃并记录 stale |
-| 快照一致性 | `TaskInstance.mutateAndCheckpoint` 在实例锁内"改状态 + 落盘"，并行节点不会交错写 | 不要绕过框架直接 mutate `TaskInstance` |
+| 快照一致性 | `TaskInstance.mutateAndCheckpoint` 在 monitor 内"改状态 + 拷贝快照"、在实例 ioMutex 内落盘（M1，§4.8）：store 收到不可变副本，写序由 ioMutex + 乱序守卫保证 | 不要绕过框架直接 mutate `TaskInstance`；自定义 store 不得持有或回写传入的副本 |
 | 并发容量 | 节点 worker 池由注入方持有（`longTaskExecutor`，`destroyMethod = "shutdown"`），`parallelism` 决定同时在跑的节点数，调度按空闲槽位补位；`submitAsync` 走引擎自有的守护 dispatch 池，不占 worker 池 | 池大小按节点吞吐规划；若提前 `shutdown` worker 池，未派发的节点不会被启动、整图判 FAILED 并输出 `graph.submitRejected` |
 | 崩溃接管 | `submit` 幂等可重入：同 instance 再次提交 = 校验版本后从最新持久化状态续跑 | 检测到卡死后**直接改 StateStore** 把 RUNNING 节点重置为 PENDING，再派发到另一 JVM |
 | `resume`/`retry`/`cancel` | 内部先 mutate 再写共享 store，随后立即进入本地调度 | **owner-only**：只对当前持有该实例的 JVM 调用；跨 JVM 改状态请直接操作 `StateStore`，不要走本接口 |

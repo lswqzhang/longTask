@@ -35,10 +35,11 @@
 
 ### 中
 
-**M1. `mutateAndCheckpoint` 持实例监视器锁做磁盘 IO**
+**M1. `mutateAndCheckpoint` 持实例监视器锁做磁盘 IO —— 已修复（2026-10-21）**
 - 位置：`TaskInstance.java:116-119`；checkpoint 链路 → `JsonFileStateStore.save:114`（`synchronized` 类锁 + FileLock 最长 2s + 可选 fsync）。
 - 影响：所有并发 worker 的状态变更被最慢一次落盘串行化；NFS/慢盘上吞吐显著退化。两层锁（实例 monitor → store monitor/文件锁）目前方向一致、无反向持锁路径，暂无死锁证据，但任何新代码在 store 回调实例同步方法（如 `Snapshot.of` 改为调用同步 getter）时会引入死锁面。
 - 建议：缩小临界区——锁内只做 mutation 并拷贝出 Snapshot，落盘移到锁外；或改为"每实例单写者队列"。
+- 修复记录（2026-10-21，采纳"锁内拷贝、锁外落盘"，以实例级公平 `ioMutex` 保持写串行，而非后台队列——M2 刚建立的同步失败语义与取消传播时序不动）：`mutateAndCheckpoint` 三段式——monitor 内 mutation + `copy()` 出不可变全量快照 → 释放 monitor → `ioMutex` 下落盘，锁序恒定 `monitor →（释放）→ ioMutex → store 锁`。签名换 `Consumer<TaskInstance>`（回调收快照副本，public API 破坏性变更，1.x 未发布不留兼容包袱）。两个关键守卫：**乱序守卫**——线程可能在"拷贝后、抢锁前"被调度推迟导致旧快照后到，`version ≤ 已落基线` 的过期快照直接跳过（全量嵌套超集保证跳过安全，杜绝版本倒退覆盖）；**基线推进用 `snapshot.version()`** 而非活实例版本（IO 期间仍有并发 touch，读活版本会推过头导致下次自撞乐观锁——三段式最容易埋的新 bug）。`claimOwner`/`persistFinal` 整体进 `ioMutex`，收尾写与在途检查点写盘严格互斥（顺带收掉 H3 记录的交错窗口）。SPI 口径：检查点路径 store 收到快照副本、不得持有/回写入参（INTEGRATION §8.1 第 8 条）。收益边界如实：store 内部本就串行，解除的是 monitor 被 IO 占住——慢盘下跃迁不再互卡、死锁面消除，fsync/FileLock 吞吐上限不变。DESIGN 新增 §4.8 + §4.2/§4.4/§5/§11 同步，INTEGRATION §8.1 同步。`M1IoDecouplingTest` 3 例钉住 IO 在途跃迁不阻塞（旧代码会卡）、过期快照跳过、抖动 store 下落盘版本严格递增。
 
 **M2. checkpoint 失败路径吞掉持久化异常，失败落盘依赖最后一搏 —— 已修复（2026-10-21）**
 - 位置：`RetryExecutor.markFailed:129-132`（persistError 仅 WARN，节点保留内存态）；成功路径 `RetryExecutor:81-87`（`stateUpdates` 已写入共享 State 后 checkpoint 才抛）。
@@ -84,4 +85,4 @@
 
 ## 五、建议处理顺序
 
-1. ~~H1~~（已修复）→ 2. ~~H2~~（已修复：owner 认领 + 终态落盘权）→ 3. ~~H3~~（已修复：per-attempt 超时强制，中断→判弃）→ 4. ~~M2~~（已修复：落盘失败可见 + 归因分离 + 协调线程容错）/ M4（可观测性与 SPI 契约，M4 剩"提为强制项"决策）→ 5. M1/M3（性能与图语义正确性）→ 6. L 级清理。
+1. ~~H1~~（已修复）→ 2. ~~H2~~（已修复：owner 认领 + 终态落盘权）→ 3. ~~H3~~（已修复：per-attempt 超时强制，中断→判弃）→ 4. ~~M2~~（已修复：落盘失败可见 + 归因分离 + 协调线程容错）/ M4（可观测性与 SPI 契约，M4 剩"提为强制项"决策）→ 5. ~~M1~~（已修复：三段式临界区 + ioMutex 写串行 + 乱序守卫）/ M3（图语义正确性）→ 6. L 级清理。

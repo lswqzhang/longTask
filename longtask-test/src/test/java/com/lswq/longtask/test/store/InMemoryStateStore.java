@@ -2,7 +2,6 @@ package com.lswq.longtask.test.store;
 
 import com.lswq.longtask.api.exception.OptimisticLockException;
 import com.lswq.longtask.api.model.NodeStatus;
-import com.lswq.longtask.api.model.State;
 import com.lswq.longtask.api.model.TaskInstance;
 import com.lswq.longtask.api.spi.StateStore;
 
@@ -89,27 +88,10 @@ public class InMemoryStateStore implements StateStore {
     }
 
     /**
-     * 独立副本. 所有 setter 都会 {@code touch()} 自增版本, 因此 version / loadedVersion
-     * 必须最后覆盖(与 {@code Snapshot.toInstance()} 同样的写法).
+     * 独立副本. M1 起直接复用 {@link TaskInstance#copy()}: 与框架检查点落盘走同一份
+     * "全量深拷贝 + 版本最后覆盖" 逻辑, setter 的 {@code touch()} 自增由 copy 内部统一处理.
      */
     private static TaskInstance copy(TaskInstance src) {
-        TaskInstance dst = new TaskInstance(src.instanceId(), src.graphId(),
-                src.graphVersion(), src.yamlHash());
-        dst.setYamlPath(src.yamlPath());
-        src.nodeStatusMap().forEach((k, v) -> dst.setNodeStatus(k, v));
-        dst.setState(new State(src.state().snapshot()));
-        src.nodeAttempts().forEach((k, v) -> dst.setAttempts(k, v));
-        src.nodeErrors().forEach((k, v) -> dst.setError(k, v));
-        dst.setOverall(src.overall());
-        dst.setCreatedAt(src.createdAt());
-        dst.setUpdatedAt(src.updatedAt());
-        // ownerToken 走 setter (touch 自增), 必须在 setVersion 覆盖之前写入.
-        dst.setOwnerToken(src.ownerToken());
-        dst.setVersion(src.version());
-        // loadedVersion 是"读侧游标", 不随快照传播: 反序列化瞬间一律对齐到已落盘的 version,
-        // 与 JsonFileStateStore.Snapshot.toInstance() 的做法一致. 直接拷旧值会让每次 load 的
-        // 游标落后一代, 下一次带版本 save 必然自撞乐观锁.
-        dst.setLoadedVersion(src.version());
-        return dst;
+        return src.copy();
     }
 }

@@ -642,11 +642,12 @@ public interface StateStore {
 
 1. 必须覆盖 `save(TaskInstance, long expectedVersion)`，使用 `UPDATE ... WHERE instance_id=? AND version=?` 形式的条件更新；
 2. 当 `WHERE version=?` 影响行数为 0 时，**抛 `OptimisticLockException`**（不要抛 `RuntimeException`，框架会按类型分支处理它）；
-3. `expectedVersion` 是**上次成功落盘（或上次加载）的版本号**，即 `TaskInstance.loadedVersion()`，不是 `instance.version()` —— 后者已经含本次 `mutateAndCheckpoint` 里的 `touch()` 自增。落盘成功后框架自己把 `loadedVersion` 推进到 `version`；
-4. 写入成功后落盘的版本号就是 `instance.version()`（框架已自增，实现方**不要**再加一）；
+3. `expectedVersion` 是**上次成功落盘（或上次加载）的版本号**，即 `TaskInstance.loadedVersion()`，不是 `instance.version()` —— 后者已经含本次 `mutateAndCheckpoint` 里的 `touch()` 自增。落盘成功后框架自己把 `loadedVersion` 推进到**所写快照的 `version`**（M1 起落盘对象是快照副本，推进不再读活实例）；
+4. 写入成功后落盘的版本号就是入参 `instance.version()`（框架已自增，实现方**不要**再加一）；
 5. 加载时把持久化的 `version` 同时回写到 `TaskInstance.version` 与 `loadedVersion`（反序列化瞬间两者基线一致），用 `ti.setVersion(v); ti.setLoadedVersion(v);`；
 6. 快照里以 `__` 开头的 `nodeErrors` 键是框架保留键（见 §6 开头的表），必须原样存取，不能过滤或改写 —— 剪枝/取消/失败归因都靠它们跨 JVM 生效。
 7. `TaskInstance.ownerToken()`（per-run 认领令牌）必须随快照往返存取，加载时回填（H2 的 takeover 判定靠它）；并在覆盖 `save(instance, v)` 后把 `supportsVersionedSave()` 覆盖为 `true`，否则框架打 `graph.versionlessStore` WARN 且认领防御不生效。注意 `setOwnerToken` 与其他 setter 一样会 `touch()` 自增版本，反序列化时必须排在 `setVersion/setLoadedVersion` **之前**。
+8. **入参生命周期（M1）**：检查点路径传给 `save` 的是 `TaskInstance.copy()` 出的不可变快照副本（DESIGN §4.8）——实现方可以安全地在锁外读取它，但**不得持有引用跨调用使用、不得向入参写回**；`claimOwner`/`persistFinal` 仍传运行中的实例对象（在实例 IO 串行锁内），两种形态下字段内容规则一致，按"用完即弃"处理总是正确的。
 
 **JDBC 参考实现骨架**：
 
