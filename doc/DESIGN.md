@@ -78,7 +78,7 @@
   - `DagScheduler`（拓扑调度 + 条件路由 + 检查点落盘）、`RetryExecutor`（重试与状态写入）、`CancellationRegistry`（单 JVM 取消信号表）、`NodeContext`、`NodeExecutor`
   - `YamlGraphParser` + `YamlHash` + `DefaultVersionResolver`
   - SPI：`StateStore`、`NodeRegistry`、`VersionResolver`
-  - 模型：`StateGraph`、`GraphNode`、`GraphEdge`（可带条件）、`NodeResult`、`RetryPolicy`、`Backoff`、`SemVer`、`State`、`TaskInstance`（带乐观锁版本号）
+  - 模型：`StateGraph`、`GraphNode`、`GraphEdge`（可带条件）、`NodeResult`、`RetryPolicy`、`Backoff`、`SemVer`、`State`、`TaskInstance`（带乐观锁版本号与 `ownerToken` 认领令牌）
   - 异常：`RetryableException`、`GraphValidationException`、`IncompatibleGraphVersionException`、`NodeNotFoundException`、`OptimisticLockException`、`TaskCancelledException`、`CorruptedStateStoreException`
 
 ### 1.2 `longtask-store-json`
@@ -90,7 +90,7 @@
   - 通过 `createTempFile` + fsync + `Files.move(ATOMIC_MOVE)` 实现持久原子写入（不支持原子 rename 时一次性 WARN 后降级为 `REPLACE_EXISTING`）
   - 覆盖 `save(instance, expectedVersion)`：先用 sidecar `FileLock` 跨进程串行化"读-校验-写"（等锁上限 2s），再读已落盘文件的 `version` 做乐观锁校验，不一致抛 `OptimisticLockException`；文件系统不支持咨询锁时一次性 WARN 后退化为进程内串行
   - 读写都校验快照 `instanceId` 与请求一致，拒绝折名碰撞（`order/1` vs `order_1`）静默互相覆盖
-  - `Snapshot` POJO ⇄ `TaskInstance` 双向映射（含 `version`）；未知字段容忍，取值无法解析判为快照损坏
+  - `Snapshot` POJO ⇄ `TaskInstance` 双向映射（含 `version` 与 `ownerToken`）；未知字段容忍，取值无法解析判为快照损坏
   - `listByStatus` 扫描 rootDir（仅适合小规模运维），坏文件跳过并打 WARN
   - 自带 9 个单元测试 `JsonFileStateStoreTest`：原子写 + 带版本检查点可回读、拒绝 stale `expectedVersion`、损坏快照抛错、未知字段容忍/坏枚举抛错、碰撞拒绝、delete 清 sidecar、list 跳过坏文件、等锁有界、锁不支持时一次性降级
 
@@ -243,7 +243,9 @@ DefaultLongTaskEngine.submitAsync(yamlPath, instanceId, initial):
 
 ```text
 runManaged():
-  1. instance.overall = RUNNING；persist()
+  1. claimOwner(): instance.ownerToken = per-run 随机 UUID, overall = RUNNING, 带版本落一笔
+     "认领写"; 撞 OptimisticLockException → 先查 __cancel__ 标记(有则抛 TaskCancelledException),
+     否则 WARN graph.claimConflict 后原样上抛 —— 零节点派发、零状态覆写 (见 §4.4)
   2. pushReady() 把所有"上游全 SUCCESS（或无上游/上游边均未激活）"的节点入队
      ready = ConcurrentLinkedQueue<GraphNode>，scheduled = 去重集合
      inFlight = AtomicInteger，workerDone = LinkedBlockingQueue<Object>（唤醒信号）
@@ -266,7 +268,8 @@ runManaged():
                      + overall = FAILED
      allReachedTerminal → overall = SUCCESS       // SUCCESS / SKIPPED 均视为终态
      否则             → overall = FAILED
-  5. persistFinal()；输出 graph.runComplete + graph.success / graph.failed
+  5. persistFinal(instance, claimToken)；输出 graph.runComplete + graph.success / graph.failed
+     // 撞锁时回查最新快照: holder 是他人 token → WARN graph.finalClaimLost, 放弃终态写上抛 (见 §4.4)
 ```
 
 无丢唤醒的关键约定：worker 在 `finally` 里**先** `inFlight.decrementAndGet()` **再**投信号，而下游入队（`pushReady`）发生在递减之前 —— 因此协调线程观察到 `inFlight == 0` 时，所有已完成节点的下游必然已进 `ready`，可以直接收敛退出，不需要额外轮询。
@@ -294,6 +297,14 @@ worker 捕获的是 `Throwable` 而不是 `Exception`：节点抛 `Error`（`NoC
 ### 4.4 检查点、乐观锁与取消
 
 ```text
+claimOwner(instance, claimToken)   // runManaged 派发任何节点之前的"认领写" (H2)
+  instance.setOwnerToken(claimToken); overall = RUNNING
+  store.save(instance, loadedVersion) 成功 → 推进基线
+  OptimisticLockException →
+      store 最新快照带 __cancel__ → throw TaskCancelledException（被取消的实例不该以 OLE 面目出现）
+      否则 WARN graph.claimConflict + 原样上抛（后到的调度器一个节点都不派发）
+  store.supportsVersionedSave() == false → 一次性 WARN graph.versionlessStore（认领防御整体失效）
+
 persist(instance) → TaskInstance.mutateAndCheckpoint(noop, persistCheckpoint)
 persistCheckpoint():
   store.save(instance, instance.loadedVersion())     // 期望版本 = 上次成功落盘的版本
@@ -302,13 +313,17 @@ persistCheckpoint():
       isCancelMarker(instanceId)?  → throw TaskCancelledException
       否                            → 原样上抛（不吞掉并发冲突）
 
-persistFinal(instance)   // runManaged 的收尾检查点, 预算 5 次
+persistFinal(instance, claimToken)   // runManaged 的收尾检查点, 预算 5 次
   store.save(instance, loadedVersion) 成功 → 推进基线并返回
-  OptimisticLockException → 读 store 最新快照; 整图非 SUCCESS 且带 __cancel__ 时把标记并回本地,
-                            把 loadedVersion 重放到最新落盘版本后重试
+  OptimisticLockException → 读 store 最新快照;
+      holder (= latest.ownerToken()) 非空且 ≠ claimToken
+          → WARN graph.finalClaimLost, 放弃终态写, 原样上抛   // 所有权已被 takeover, 不许覆盖接管者进度
+      否则: 整图非 SUCCESS 且带 __cancel__ 时把标记并回本地,
+            把 loadedVersion 重放到最新落盘版本后重试
   5 次用尽 → 上抛最后一次 OptimisticLockException（有界, 不会无限挂住调用线程）
 ```
 
+- **owner 认领与落盘权 (H2)**："per-JVM 独占调度"此前只是文档假设，双调度器抢同一实例时靠检查点撞锁碰运气，且 `persistFinal` 无条件重放基线 —— 被 takeover 的旧 owner 收尾时会把接管者正在跑的进度覆盖成自己的过期终态。现在每次 `run` 派发前以 per-run 随机 `ownerToken` 做认领写（撞锁即拒绝派发任何节点），终态落盘撞锁时回查最新快照的 holder：是外人就放弃终态写并上抛（`graph.finalClaimLost`）。崩溃接管天然通过：无人推进版本，新 owner 认领成功并把死 token 换掉。取消重放路径不受影响：`cancel()` 是 load→mutate→save，快照里携带的仍是运行中 owner 的 token，holder==self，重放照旧。注意防御成立的前提是 store 做真实版本校验并**回传 ownerToken 字段**；`supportsVersionedSave()` 默认 `false` 的 store 只能享受单 JVM 保护，框架打一次性 `graph.versionlessStore` WARN。`OwnerClaimTest` 四条钉住认领拒绝、takeover 后放弃终态写、死 token 接管、串行重入。
 - **收尾为什么单独走一条路径**：`runManaged` 最后一次落盘已经"没有后续动作需要被取消拦住"。此前它复用 `persistCheckpoint`，于是 `cancel()` 的版本写抢占终态检查点后，框架抛出 `TaskCancelledException`，终态一个字节都没落盘 —— 取消过的实例在 store 里永远停在 `a=RUNNING`，而 `submit` 以裸异常收尾（与 `TaskInstance submit(...)` 的契约和"软取消"文档都不符）。现在终态检查点冲突时重放基线并落盘，`submit`/`resume` 返回 `overall=FAILED` 的实例。
 - `TaskInstance.mutateAndCheckpoint(Runnable mutation, Runnable checkpoint)` 是 `synchronized` 的：把"改状态"和"落盘"锁在同一把实例锁内，保证并行节点不会交错写出脏快照。
 - 版本基线只跟随**落盘成功**：`mutateAndCheckpoint(mutation, checkpoint)` 里 `mutation` 的 `touch()` 一定发生在 `checkpoint` 之前，落盘成功后立刻 `setLoadedVersion(version)`，因此 `loadedVersion` 永远等于最后一次落盘的版本；一旦在某次写盘之后又自增了版本却不重放基线，下一次带版本写必然自撞乐观锁（`persistFinal` 每次重试前把基线重放到 store 最新落盘版本，就是为了守住这条）。纯内存的批量改写（如 `markUnreachedAsSkipped` 循环）不在循环内落盘，统一由收尾 `persistFinal()` 写一次。
@@ -404,7 +419,8 @@ persistFinal(instance)   // runManaged 的收尾检查点, 预算 5 次
 
 版本号语义：`TaskInstance.version` 由每个 setter 触发的 `touch()` 自增（同时刷新 `updatedAt`）；
 `loadedVersion` 记录"最近一次成功落盘的版本"，作为下次 `save(instance, expectedVersion)` 的期望值，落盘成功后由框架写回 `version()`。
-反序列化时两者对齐到文件里的 `version`；旧文件缺 `version` 字段按 `0L` 处理，与新建实例一致。
+`ownerToken` 是 per-run 认领令牌（H2，§4.4）：由 `claimOwner` 写入并随快照往返，回查落盘权时以它区分"谁还拥有这个实例"。
+反序列化时两者对齐到文件里的 `version`；旧文件缺 `version` 字段按 `0L` 处理，与新建实例一致；旧文件缺 `ownerToken` 为 `null`，收尾检查按"无法判定"降级为既有重放路径。
 
 ### 7.1 Snapshot JSON 形状（与代码 verbatim 对齐）
 
@@ -422,7 +438,8 @@ persistFinal(instance)   // runManaged 的收尾检查点, 预算 5 次
   "overall": "RUNNING",
   "createdAt": "2026-10-06T01:23:45Z",
   "updatedAt": "2026-10-06T01:24:01Z",
-  "version": 37
+  "version": 37,
+  "ownerToken": "9f3c1a7e-…（per-run 认领令牌, H2；旧文件缺此字段=null）"
 }
 ```
 
@@ -445,8 +462,11 @@ persistFinal(instance)   // runManaged 的收尾检查点, 预算 5 次
   否则视为冲突（current 记为 `-1`）→ 落盘。等锁超时抛 `IllegalStateException("Timed out …")`；
   文件系统不支持咨询锁（`FileChannel.open`/`tryLock` 抛 `IOException`/`UnsupportedOperationException`）时一次性
   `store.fileLockUnsupported` WARN，之后退化为仅进程内 `synchronized`。同 JVM 别处持锁（`OverlappingFileLockException`）
-  按争抢等待，**不**退化成无锁写。
+  按争抢等待，**不**退化成无锁写。本实现做真实版本校验，故 `supportsVersionedSave()` 覆盖为 `true`（框架的 owner 认领
+  与终态落盘权防御依赖它，见 §4.4）。
 - 加载：JSON → `Snapshot.toInstance()` → `TaskInstance`（同时回填 `version` 与 `loadedVersion`）。
+  `ownerToken` 一并回传（认领令牌必须跨落盘往返）；`toInstance()` 里 `setOwnerToken` 会 `touch()` 自增版本，
+  因此必须排在 `setVersion/setLoadedVersion` 之前 —— 与其余 setter 同一条顺序规则。
   未知字段被忽略（`@JsonIgnoreProperties` + `FAIL_ON_UNKNOWN_PROPERTIES` 关闭，便于读写方版本错位），
   但状态枚举名 / `graphVersion` 字符串无法解析属于快照损坏，包成 `CorruptedStateStoreException("Invalid checkpoint snapshot …")`。
 - `delete`：`Files.deleteIfExists` 依次删快照与 sidecar 锁文件，失败仅 WARN（锁文件删不掉不影响正确性，下次写会重建）。
@@ -474,7 +494,8 @@ if 存在残余 FAILED 节点:                                    // H1: 入口�
     // retry 走 rejectFailed=false 的内部路径, 闭包外 FAILED 保持终态 (定向重试语义)。
     // 救兄弟 SKIPPED: 对兄弟节点 id 调 retry, recoverInterrupted 会连带复位所有带标记节点。
 scheduler.recoverInterrupted(instance)   // 遗留 RUNNING → PENDING；带 __skipped_by_failure__ 标记的 SKIPPED → PENDING
-scheduler.run(instance, graph)           // pushReady 跳过 SUCCESS/RUNNING/SKIPPED/FAILED
+scheduler.run(instance, graph)           // 先 claimOwner 换新 token (H2, 见 §4.4)，
+                                         // pushReady 跳过 SUCCESS/RUNNING/SKIPPED/FAILED
 ```
 
 `retry(id, nodeIdOrType)`：
@@ -492,7 +513,7 @@ resumeInternal(id, rejectFailed=false)   // 复用恢复 + 调度循环，绕过
 
 `cancel(id)`：最多 5 次尝试
 `load → 校验非终态（SUCCESS/SKIPPED 直接 IllegalStateException）→ overall=FAILED + error("__cancel__","cancelled by user") → save(expectedVersion)`；
-遇 `OptimisticLockException` 时按 `50ms × attempt` 退避后重载最新快照再写。运行中的 worker 在下一个安全检查点感知并抛 `TaskCancelledException`；整图收尾不抛 —— `persistFinal` 重放基线后把终态落盘，`submit`/`resume` 返回 `overall=FAILED` 且带 `__cancel__` 的实例（§4.4）。本 JVM 没在跑的实例，`cancel` 只留下 store 里的标记（不触碰 `CancellationRegistry`，见 §4.4）。
+遇 `OptimisticLockException` 时按 `50ms × attempt` 退避后重载最新快照再写。运行中的 worker 在下一个安全检查点感知并抛 `TaskCancelledException`；整图收尾不抛 —— `persistFinal` 重放基线后把终态落盘，`submit`/`resume` 返回 `overall=FAILED` 且带 `__cancel__` 的实例（§4.4）。收尾重放的前提是 holder 校验通过（§4.4 H2）：`cancel()` 走 load→mutate→save，`ownerToken` 原样携带，快照 holder 仍是运行中的 owner，因此软取消路径不受认领防御影响。本 JVM 没在跑的实例，`cancel` 只留下 store 里的标记（不触碰 `CancellationRegistry`，见 §4.4）。
 
 ---
 
@@ -500,7 +521,7 @@ resumeInternal(id, rejectFailed=false)   // 复用恢复 + 调度循环，绕过
 
 `BaseEngineTest` 装配一个 `Executors.newFixedThreadPool(8)` + `InMemoryStateStore` + `SimpleNodeRegistry` 的轻量引擎，覆盖全流程、重试、并行、恢复、版本与 SPI 替换。
 
-`InMemoryStateStore` **刻意对齐生产实现**：存/取都走独立副本（等价序列化往返），`save(instance, expectedVersion)` 做真实版本校验，无快照时仅 `expectedVersion=0` 合法。早先的实现直接把调用方对象塞进 map 且不覆盖带版本重载，于是"副本 + 乐观锁"这条只有跨线程/跨 JVM 才存在的路径在集成测试里被免费得到 —— 冲突分支、冲突后的取消回查、以及 `engine.cancel` 与运行中 worker 的版本争抢从未被执行（取消相关的两条缺陷正是这样被掩盖了整轮，见 §4.4）。另备 `failNextSavesWithConflict(n)` 旋钮用于注入抢占。
+`InMemoryStateStore` **刻意对齐生产实现**：存/取都走独立副本（等价序列化往返），`save(instance, expectedVersion)` 做真实版本校验，无快照时仅 `expectedVersion=0` 合法。早先的实现直接把调用方对象塞进 map 且不覆盖带版本重载，于是"副本 + 乐观锁"这条只有跨线程/跨 JVM 才存在的路径在集成测试里被免费得到 —— 冲突分支、冲突后的取消回查、以及 `engine.cancel` 与运行中 worker 的版本争抢从未被执行（取消相关的两条缺陷正是这样被掩盖了整轮，见 §4.4）。另备 `failNextSavesWithConflict(n)` 旋钮用于注入抢占。副本 `copy()` 携带 `ownerToken` 且 `setOwnerToken` 排在版本对齐之前（同 setter 触版本规则）；`supportsVersionedSave()` 覆盖为 `true`，认领防御在集成测试里真实生效（`OwnerClaimTest`）。
 
 | 测试类 | 断言 |
 | --- | --- |
@@ -518,6 +539,7 @@ resumeInternal(id, rejectFailed=false)   // 复用恢复 + 调度循环，绕过
 | `CustomStateStoreTest` | 注入的 `InMemoryStateStore` 被引擎使用（`store.size()==1`）。 |
 | `LoggingTest` / `BadCaseLogTest` | `node.start / node.success / graph.start / graph.success` 事件；失败路径 `node.failed` + `BAD_CASE` Marker；重试耗尽的 error 文本可见。 |
 | `RuntimeHardeningTest` | 12 例：`retry` 重置目标及传递下游；条件边只激活匹配分支（`pass=SUCCESS`/`fail=SKIPPED`）；并行检查点落盘仍有效且 attempts 可见；同版本但 YAML 变更后 `resume` 被拒；遗留 `RUNNING` 被 `resume` 归一为 PENDING 后续跑（篡改快照后必须 `store.save` 才生效）；取消在节点安全检查点生效（`overall=FAILED`、下游 `SKIPPED`、`__cancel__` 标记）；取消空闲实例后 `CancellationRegistry.isCancelled` 仍为 `false`（静态表不泄漏）；节点抛 `Error` 后该节点 `FAILED` + `nodeErrors` 有文本、下游 `SKIPPED`、整图 `FAILED`；`submit`/`resume` 原样抛 `IncompatibleGraphVersionException`、`IllegalStateException`（不再裹 `RuntimeException`）；无取消标记的乐观锁冲突原样上抛 `OptimisticLockException`；终态检查点重放有 5 次预算（用尽后上抛，不会无限重试）；取消与冲突争抢下终态仍落盘（store 里不留 `RUNNING`、`__cancel__` 可见）。 |
+| `OwnerClaimTest` | 4 例（H2 owner 认领）：认领写撞锁时零节点派发、零快照落盘；运行中被 takeover（外部改写 `ownerToken` 并推进版本）后终态写被放弃（`graph.finalClaimLost`）且 `submit` 上抛 `OptimisticLockException`、磁盘保留接管者状态；遗留死 `ownerToken` 的崩溃快照可被 `resume` 认领接管并换新 token 跑完；串行重复 `submit` 认领不自撞、幂等返回 SUCCESS（每次换新 token、不重跑节点）。 |
 | `SkippedProvenanceTest` | 4 例：兄弟分支因上游失败被标 `__skipped_by_failure__` 后，`retry(失败节点)` 能把它救回并跑到 SUCCESS（标记随快照落盘，换 JVM 同样可辨）；条件边剪枝产生的 SKIPPED **不**被 `resume` 复活；取消后 `resume` 重跑从未执行的节点；只重试下游且上游仍 FAILED 时实例停在 PENDING、不留过期的跳过声明。 |
 | `JsonFileStoreEngineTest` | 2 例：把引擎接到生产 `JsonFileStateStore` 上跑（此前引擎级零覆盖）—— 软取消返回 `FAILED` 实例且磁盘上不留 `RUNNING`；崩溃态（节点停在 `RUNNING`）从文件快照 `resume` 后跑完且不留 `RUNNING`。 |
 | `JsonFileStateStoreTest` | （在 `longtask-store-json` 模块内）9 例：原子写后能按版本回读检查点（目录只留 `.json` + `.lock`，无 `.tmp` 残留）；stale `expectedVersion` 被拒并抛 `OptimisticLockException`；损坏 JSON 抛 `CorruptedStateStoreException` 而非当作实例不存在；未知字段被忽略但未知状态枚举名判为快照损坏；`order/1` 与 `order_1` 折名碰撞时拒绝覆盖；`delete` 连带清掉 sidecar 锁；`listByStatus` 跳过坏文件但仍返回好文件；sidecar 被外部持锁时等待有界（约 2s 后 `IllegalStateException`）且不留半写快照；文件系统不支持咨询锁时一次性降级为进程内串行、写入照常成功。 |
@@ -562,7 +584,10 @@ Demo 节点用 Log4j2 `BAD_CASE` Marker 标记关键错误路径，可由 `Loggi
 | `graph.start` | `DagScheduler.runManaged` 入口 | `instanceId, graphId, graphVersion, nodes, parallelism` |
 | `graph.nodeFailure` | worker 内 `runNode` 抛任何 `Throwable`（业务异常、取消、`Error`）| `nodeId, cause`（`Throwable#toString()`，含异常类名） |
 | `graph.branchPruned` | 条件边剪枝把 PENDING 节点置 SKIPPED | `instanceId, nodeId, unsatisfiedEdges`（逐条含期望值/实际值，键缺失会显式标注） |
-| `graph.finalCheckpointConflict` | 终态检查点被并发写抢占，重放基线后再试 | `instanceId, attempt, expectedVersion, actualVersion`（5 次用尽则整图以 `OptimisticLockException` 收尾） |
+| `graph.finalCheckpointConflict` | 终态检查点被并发写抢占，重放基线后再试 | `instanceId, attempt, expectedVersion, actualVersion`（5 次用尽则整图以 `OptimisticLockException` 收尾；holder 是他人 token 时不走这条，见 `graph.finalClaimLost`） |
+| `graph.claimConflict` | owner 认领写撞锁（另一调度器持有该实例），拒绝派发任何节点 | `instanceId, expectedVersion, actualVersion`（随后原样上抛 `OptimisticLockException`；最新快照带 `__cancel__` 时不经过这条，直接转 `TaskCancelledException`） |
+| `graph.finalClaimLost` | 终态落盘撞锁且最新快照 holder 是他人 token（已被 takeover），放弃终态写 | `instanceId, expectedVersion, actualVersion`（上抛 `OptimisticLockException`，不覆盖接管者进度） |
+| `graph.versionlessStore` | `StateStore.supportsVersionedSave()` 为 false —— owner 认领/取消传播的乐观锁防御全部失效 | 无参数，进程内一次性 WARN（`AtomicBoolean` 去重） |
 | `graph.submitRejected` | 节点 worker 池已 `shutdown`，无法派发 | `instanceId, nodeId, cause`（整图随即判 FAILED） |
 | `scheduler.noSignal` | 协调线程 60s 没收到 worker 结束信号但仍有在途节点 | `instanceId, inFlight`（理论不应发生，出现即说明信号丢失） |
 | `graph.runComplete` | 主循环退出 | `instanceId, statuses(全节点状态摘要)` |
@@ -613,7 +638,7 @@ record NodeContext(
 | --- | --- | --- |
 | 定位 | 纯执行 JAR | 自带派发器（MQ / DB poll / RPC），决定哪个 JVM 持有哪个 instance |
 | 实例所有权 | 假定单个 `TaskInstance` 从开始到结束由**同一 JVM** 负责（`DagScheduler`/`RetryExecutor` 均为 per-JVM），跨 JVM 不协调 | 保证同一时刻只有一个 JVM 调用引擎接口 |
-| 写冲突 | `persistCheckpoint` 用 `save(instance, loadedVersion)`，冲突抛 `OptimisticLockException` 且**不吞**；整图收尾的 `persistFinal` 例外：重放基线后最多再试 5 次（§4.4） | 自建 store 必须实现带 `expectedVersion` 的条件更新（`UPDATE ... WHERE version = ?`，影响 0 行即抛），否则等于放弃保护 |
+| 写冲突 | `claimOwner`（派发前认领写）与 `persistCheckpoint` 用 `save(instance, loadedVersion)`，冲突抛 `OptimisticLockException` 且**不吞**；整图收尾的 `persistFinal` 例外：holder 是他人 token 直接放弃落盘上抛（`graph.finalClaimLost`），否则重放基线后最多再试 5 次（§4.4） | 自建 store 必须实现带 `expectedVersion` 的条件更新（`UPDATE ... WHERE version = ?`，影响 0 行即抛），否则等于放弃保护；还须把 `ownerToken` 字段随快照往返存回，并把 `supportsVersionedSave()` 覆盖为 `true` |
 | 冲突处置 | 运行中检查点**不自动重试**；`cancel()`（5 次，退避 `50ms × attempt`）与终态检查点（5 次重放）是仅有的两处 | 其余冲突自行决策：重新派发 / 业务侧重试 `submit` / 放弃并记录 stale |
 | 快照一致性 | `TaskInstance.mutateAndCheckpoint` 在实例锁内"改状态 + 落盘"，并行节点不会交错写 | 不要绕过框架直接 mutate `TaskInstance` |
 | 并发容量 | 节点 worker 池由注入方持有（`longTaskExecutor`，`destroyMethod = "shutdown"`），`parallelism` 决定同时在跑的节点数，调度按空闲槽位补位；`submitAsync` 走引擎自有的守护 dispatch 池，不占 worker 池 | 池大小按节点吞吐规划；若提前 `shutdown` worker 池，未派发的节点不会被启动、整图判 FAILED 并输出 `graph.submitRejected` |
@@ -649,7 +674,7 @@ public interface LongTaskEngine {
 | `IncompatibleGraphVersionException` | `DagScheduler.checkVersion` | 续跑时 MAJOR 变化 |
 | `IllegalStateException` | `DagScheduler.checkDefinition` | 同版本但 YAML 内容哈希变化 |
 | `IllegalStateException` | `DefaultLongTaskEngine.resume` 入口（`requireNoFailedNodes`） | 实例残余 FAILED 终态节点：resume 不重排 FAILED，放行只会空转原样落回 FAILED（假续跑），故硬拒绝且零副作用；改用 `retry`（见 §7.2 / INTEGRATION §6.5） |
-| `OptimisticLockException` | `StateStore.save(instance, expectedVersion)`、`DagScheduler.persistCheckpoint`、`persistFinal`（5 次重放用尽） | 落盘版本与期望不符（并发写 / 跨 JVM 抢占） |
+| `OptimisticLockException` | `StateStore.save(instance, expectedVersion)`、`DagScheduler.claimOwner`（派发前认领）、`persistCheckpoint`、`persistFinal`（holder 是他人 token 立即上抛；否则 5 次重放用尽后上抛） | 落盘版本与期望不符（并发写 / 跨 JVM 抢占 / 已被 takeover） |
 | `TaskCancelledException` | `RetryExecutor.runNode`、`DagScheduler.persistCheckpoint` | 尝试开始前检测到取消，或**运行中**写盘冲突后回查到 `__cancel__`；整图收尾不再抛（返回 FAILED 实例，§4.4） |
 | `CorruptedStateStoreException` | `JsonFileStateStore.load`、`listByStatus`（内部消化为 WARN） | 快照 JSON 解析失败，或状态枚举名/版本号取值无法解析 |
 | `IllegalArgumentException` | `DefaultLongTaskEngine` 各入口、`JsonFileStateStore` | `instanceId` 不存在、`nodeId` 图中无匹配、两个 instanceId 折叠成同一快照文件（`Instance id collision`） |

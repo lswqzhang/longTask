@@ -602,6 +602,11 @@ public interface StateStore {
         save(instance);
     }
 
+    /** 本 store 的 save(instance, expectedVersion) 是否做**真实**版本校验.
+     *  默认 false: 框架的 owner 认领与终态落盘权防御(DESIGN §4.4)整体失效,
+     *  并打一次性 WARN graph.versionlessStore. 集群实现必须覆盖为 true. */
+    default boolean supportsVersionedSave() { return false; }
+
     Optional<TaskInstance> load(String instanceId);
     void delete(String instanceId);
     List<TaskInstance> listByStatus(NodeStatus status);
@@ -616,6 +621,7 @@ public interface StateStore {
 4. 写入成功后落盘的版本号就是 `instance.version()`（框架已自增，实现方**不要**再加一）；
 5. 加载时把持久化的 `version` 同时回写到 `TaskInstance.version` 与 `loadedVersion`（反序列化瞬间两者基线一致），用 `ti.setVersion(v); ti.setLoadedVersion(v);`；
 6. 快照里以 `__` 开头的 `nodeErrors` 键是框架保留键（见 §6 开头的表），必须原样存取，不能过滤或改写 —— 剪枝/取消/失败归因都靠它们跨 JVM 生效。
+7. `TaskInstance.ownerToken()`（per-run 认领令牌）必须随快照往返存取，加载时回填（H2 的 takeover 判定靠它）；并在覆盖 `save(instance, v)` 后把 `supportsVersionedSave()` 覆盖为 `true`，否则框架打 `graph.versionlessStore` WARN 且认领防御不生效。注意 `setOwnerToken` 与其他 setter 一样会 `touch()` 自增版本，反序列化时必须排在 `setVersion/setLoadedVersion` **之前**。
 
 **JDBC 参考实现骨架**：
 
@@ -629,7 +635,7 @@ public class JdbcStateStore implements StateStore {
     public void save(TaskInstance instance, long expectedVersion) {
         int rows = jdbc.update(
             "UPDATE longtask_instance SET version=?, status=?, state=?, node_status=?, " +
-            "node_attempts=?, node_errors=?, updated_at=? " +
+            "node_attempts=?, node_errors=?, owner_token=?, updated_at=? " +
             "WHERE instance_id=? AND version=?",
             instance.version(),                              // 框架已 touch()，不要再 +1
             instance.overall().name(),
@@ -637,6 +643,7 @@ public class JdbcStateStore implements StateStore {
             toJson(instance.nodeStatusMap()),
             toJson(instance.nodeAttempts()),
             toJson(instance.nodeErrors()),
+            instance.ownerToken(),                           // 认领令牌必须往返 (H2)
             Timestamp.from(instance.updatedAt()),
             instance.instanceId(),
             expectedVersion);
@@ -651,8 +658,12 @@ public class JdbcStateStore implements StateStore {
     @Override
     public Optional<TaskInstance> load(String instanceId) {
         // SELECT * WHERE instance_id=? → 反序列化为 TaskInstance
-        // 记得 ti.setVersion(version); ti.setLoadedVersion(version);
+        // 记得 ti.setOwnerToken(tok) 排在 ti.setVersion(version); ti.setLoadedVersion(version); 之前
+        // (setter 会 touch 自增版本); 并回填三件套.
     }
+
+    @Override
+    public boolean supportsVersionedSave() { return true; }  // 本实现做真实 WHERE version 校验
     // ... delete / listByStatus 略
 }
 ```
@@ -748,11 +759,13 @@ JVM-A 收到 instance-X, 加载 (version=N), 开始执行, 中途崩溃.
 JVM-B 调 engine.submit(...) → 加载 (version=M > N) → 续跑.
 ```
 
-`submit` 是幂等的：同一 instance 多次提交，效果是"读最新持久化状态 → 从 PENDING 节点续跑"。
+`submit` 是幂等的：同一 instance 多次提交，效果是"读最新持久化状态 → 从 PENDING 节点续跑"。每次 run 开头框架会做一笔 **owner 认领写**（`ownerToken` 换成新的 per-run 随机令牌，见 DESIGN §4.4）：串行重入不自撞（加载后基线对齐，认领必过）；只有当别的调度器在"加载→认领"窗口内推进了版本才会抛 `OptimisticLockException` —— 这正是期望行为，说明实例并未易主崩溃，而是有人在同时调度。
 
 ### 9.6 retry / resume / cancel 是 owner-only
 
 这三个方法**假定调用 JVM 是当前 owner**。跨 JVM 调用应直接通过 `StateStore` 修改 `overall` 或节点状态，**不通过本接口**。
+
+框架侧有一层防御（H2）：每次 run 以 `ownerToken` 认领，后到的调度器在认领写即被拒（`graph.claimConflict`，零节点派发）；已被 takeover 的旧调度器收尾时发现 holder 是外人会**放弃终态写**（`graph.finalClaimLost`），不会覆盖接管者进度。这是"响亮失败"的兜底，不是派发机制——MQ 重投递、双消费等场景的正确性仍由上面的派发协议保证；且前提是 store 做真实版本校验并往返 `ownerToken`（`supportsVersionedSave()`，见 §8.1）。
 
 ---
 
@@ -769,7 +782,7 @@ JVM-B 调 engine.submit(...) → 加载 (version=M > N) → 续跑.
 | `IllegalStateException`（残余 FAILED 节点） | `resume` 入口硬拒绝：实例存在 FAILED 终态节点（resume 不会重排它们，放行的"续跑"只会空转一圈原样落回 FAILED）。抛错零副作用，消息里列出节点 id | 用 `retry(instanceId, 失败节点)` 重跑失败节点；只想救回带 `__skipped_by_failure__` 标记的兄弟分支，对兄弟节点 id 调 `retry`（见 §6.5 状态表）。 |
 | `CorruptedStateStoreException` | `JsonFileStateStore.load` 解析快照 JSON 失败（文件损坏，**不等于**实例不存在） | 修复/清理该 `.json`；不要用 `submit` 直接覆盖，先确认历史状态可否恢复。 |
 | `NodeNotFoundException` | flow.yaml 的 `type` 找不到对应 bean | 检查 `@Component("xxx")` 名与 YAML 一致。 |
-| `OptimisticLockException` | `StateStore.save(instance, v)` 版本冲突。运行中检查点原样上抛；**整图收尾**检查点例外：它把冲突当作"重放版本基线再落盘"的信号，最多 5 次，用尽后才上抛（见 §10.2） | 重新 `load` 后再 `submit`；或派发到另一 JVM。 |
+| `OptimisticLockException` | `StateStore.save(instance, v)` 版本冲突。三处落点：**派发前认领写**（`claimOwner`，撞上即拒绝执行任何节点，`graph.claimConflict`）与**运行中检查点**原样上抛；**整图收尾**检查点分流（见 §10.2）：holder 是他人 `ownerToken` → 直接放弃终态写上抛（`graph.finalClaimLost`）；否则当作"重放版本基线再落盘"信号最多 5 次后用尽上抛 | 重新 `load` 后再 `submit`；或派发到另一 JVM。`finalClaimLost` 说明实例已被接管，**不要**盲目重试，确认接管方状态即可。 |
 | `TaskCancelledException` | 框架在节点边界感知到 `__cancel__` 时抛出，**不会**从 `submit`/`resume` 逃出（收尾路径已改为返回 FAILED 实例，见 §6.4）；业务节点内可主动抛它做让出 | 节点可提前退出，避免浪费资源；调用方无需按它分支。 |
 | `IllegalArgumentException` | `resume`/`retry`/`status`/`cancel` 传入的 `instanceId` 在 store 中不存在；`retry` 的 `nodeIdOrType` 在图中无匹配；或 `JsonFileStateStore` 检测到 `safeName` 折叠后的**文件名归属冲突**（见 §7.1） | 检查调用参数；实例可能已被 `delete`。文件名冲突请改用不会被折叠的 id。 |
 
@@ -789,9 +802,9 @@ try {
 }
 ```
 
-唯一例外是**整图收尾检查点**：此时已没有后续动作需要被拦住，丢掉终态会让实例永久停在中间态，所以它以 store 最新快照重放版本基线、最多重试 5 次（每次打一条 `graph.finalCheckpointConflict` WARN），并把并发方写入的 `__cancel__` 标记并回本地（整图 SUCCESS 时不采纳，实际执行结果优先）。5 次用尽仍原样上抛，**有界**，不会挂死调用线程。
+唯一例外是**整图收尾检查点**：此时已没有后续动作需要被拦住，丢掉终态会让实例永久停在中间态。但它先看最新快照的 `ownerToken`（H2）：holder 是**别人的令牌**说明已被 takeover，重放基线等于覆盖接管者的进度 —— 此时直接放弃终态写、上抛冲突（`graph.finalClaimLost`），**不进重试预算**。holder 是自家令牌（或缺令牌的历史快照按既有语义放行）才以 store 最新快照重放版本基线、最多重试 5 次（每次打一条 `graph.finalCheckpointConflict` WARN），并把并发方写入的 `__cancel__` 标记并回本地（整图 SUCCESS 时不采纳，实际执行结果优先）。5 次用尽仍原样上抛，**有界**，不会挂死调用线程。
 
-前提仍是 owner-only：重放基线意味着这次终态落盘覆盖并发写方的版本推进。同一实例被多个 JVM 并发执行时这不是"修复"而是"数据竞争"，请回到 §9.2 的派发约束。
+前提仍是 store 做真实版本校验：重放基线意味着这次终态落盘覆盖并发写方的版本推进，`supportsVersionedSave()` 返回 false 的 store 上认领与落盘权防御全部失效（框架只打一次性 `graph.versionlessStore` WARN）。同一实例被多个 JVM 并发调度时正确性仍靠 §9.2 的派发约束 —— 框架层现在做的是把"静默互相覆盖"变成"响亮失败"。
 
 ---
 
@@ -826,7 +839,10 @@ logback / log4j2 配 `%X{instanceId}` / `%X{nodeId}` 即可在日志中自动带
 | `node.retry` | RetryableException 且还有重试次数 | nodeId, attempt, nextAttempt, backoffMs, cause |
 | `node.failed` | 重试耗尽 / 非重试异常 / 节点抛 `Error` | nodeId, attempts, durationMs, stackHash, cause |
 | `node.failed.persist_error` | 失败落盘时 checkpoint 抛非取消异常（节点状态保持原样，由调度器决策） | nodeId, cause |
-| `graph.finalCheckpointConflict` | 整图收尾检查点撞乐观锁，重放基线后重试（见 §10.2） | instanceId, attempt, expectedVersion, actualVersion |
+| `graph.finalCheckpointConflict` | 整图收尾检查点撞乐观锁，重放基线后重试（见 §10.2；holder 为外人令牌时走 `graph.finalClaimLost`，不重试） | instanceId, attempt, expectedVersion, actualVersion |
+| `graph.claimConflict` | 派发前 owner 认领写撞锁——另一调度器持有该实例，拒绝派发任何节点后原样上抛（§4.4/§9.6） | instanceId, expectedVersion, actualVersion |
+| `graph.finalClaimLost` | 终态落盘撞锁且最新快照 holder 是他人 `ownerToken`（已被 takeover），放弃终态写上抛 | instanceId, expectedVersion, actualVersion |
+| `graph.versionlessStore` | `StateStore.supportsVersionedSave()` 为 false，认领/落盘权防御整体失效；进程内一次性 WARN | 无 |
 | `scheduler.noSignal` | 协调线程 60s 未收到 worker 结束信号但仍有在途节点 | instanceId, inFlight |
 | `store.fileLockUnsupported` | sidecar 咨询锁不被文件系统支持，一次性 WARN 后退化为进程内串行 | dir, cause |
 | `store.atomicMoveUnsupported` | `ATOMIC_MOVE` 不被支持，一次性 WARN 后改用普通 rename（读者可能看到半写快照） | dir, cause |

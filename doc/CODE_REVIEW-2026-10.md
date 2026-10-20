@@ -21,10 +21,11 @@
 - 建议：要么在 `pushReady`/`recoverInterrupted` 把 FAILED 视为可重跑（清除 error、置 PENDING），要么在 `resume()` 入口对存在 FAILED 节点的实例直接抛异常并提示改用 `retry()`。当前文档必须修正。补一条 `ResumeTest` 用例锁定所选语义。
 - 修复记录（2026-10-21，方案经两轮决策收敛为**入口硬拒绝**）：`DefaultLongTaskEngine.resume` 走 `resumeInternal(instanceId, rejectFailed=true)`，在版本/YAML 校验与取消清理之后、任何 mutate/落盘之前，对残余 FAILED 节点抛 `IllegalStateException`（零副作用，消息列出节点并指向 `retry`）；`retry` 走 `rejectFailed=false` 内部路径，保住"闭包外 FAILED 保持终态"的定向重试语义。兄弟 SKIPPED 救援改由 `retry(兄弟节点 id)` 承担（`recoverInterrupted` 本就连带复位所有带标记节点），INTEGRATION §6.3/§6.5 与 DESIGN §7.2/日志表/测试表同步改写。`DagScheduler` 类头注释与 `LongTaskEngine.resume/retry` javadoc 已与代码一致。`ResumeTest.resume_refuses_failed_nodes_and_retry_finishes_the_graph` 钉住：拒绝抛错 + store 原样 + retry 后整图 SUCCESS。
 
-**H2. `submit()`/`resume()` 对正在运行的实例无占用检查，并发双跑会覆盖在跑实例的状态**
+**H2. `submit()`/`resume()` 对正在运行的实例无占用检查，并发双跑会覆盖在跑实例的状态 —— 已修复（2026-10-21）**
 - 位置：`DefaultLongTaskEngine.submit:79` / `resume:124`（直接 `scheduler.run`）；`DagScheduler.persistFinal:351-372`（冲突时"以 store 最新快照重放版本基线"强制落盘）。
 - 影响：owner-JVM 假设写在注释里（`DagScheduler:40-47`），但框架入口不提供任何机制保证。第二个调度器把第一个 JVM 正在执行的 RUNNING 节点当作"已在跑"跳过（`pushReady:240`），立刻得出"无可跑节点"→ 整图 FAILED，`persistFinal` 再**刻意覆盖**并发写方的版本推进，把 RUNNING 节点改写成 SKIPPED。业务侧重复提交 / 多实例部署漏配派发层时，正常跑的任务会被判死且状态被破坏，恢复后双写更会互相打回。
 - 建议：入口做最小防御——`submit`/`resume` 时若 store 中 `overall=RUNNING` 且 `updatedAt` 在最近 N 秒内，拒绝并抛 `IllegalStateException`；或提供基于 `save(instance, expectedVersion)` 的"认领"写（原子把 PENDING/FIRST-RUN 置 RUNNING）。至少在 README/INTEGRATION 把"重复提交 = 数据破坏"写明。
+- 修复记录（2026-10-21，采纳建议中的"认领写"方案并延伸到终态落盘权）：`DagScheduler.run` 生成 per-run 随机 `claimToken`，派发任何节点前 `claimOwner` 把 `ownerToken`+`overall=RUNNING` 做一笔带版本认领写 —— 版本已被他人推进即抛 `OptimisticLockException`（`graph.claimConflict` WARN），零节点派发、零状态覆写（比"RUNNING+时间窗拒绝"更准：时间窗是启发式，认领是原子 CAS）。`persistFinal` 撞锁时回查最新快照 holder：非本令牌（已被 takeover）→ WARN `graph.finalClaimLost`、**放弃终态写**并上抛，不再无条件重放基线覆盖接管者；holder 为自家令牌或缺令牌历史快照时维持既有"重放 + 取消并回"路径，软取消语义与 5 次预算不变。`TaskInstance` 新增 `ownerToken` 字段并随 `JsonFileStateStore`/`InMemoryStateStore` 快照往返；`StateStore` 新增 `supportsVersionedSave()`（默认 false → 一次性 `graph.versionlessStore` WARN，M4 的静默退化由此可见）。崩溃接管天然通过（无人推进版本），串行重入不自撞（加载后基线对齐）。DESIGN §4.2/§4.4/§7/日志表/异常表、INTEGRATION §8.1 契约与 JDBC 骨架/§9.5/§9.6/§10.1/§10.2/§11 已同步。`OwnerClaimTest` 4 例钉住：认领撞锁零派发、takeover 后终态写放弃且磁盘保留接管者状态、死 token 快照可被 resume 认领接管换新、串行重复 submit 幂等。
 
 **H3. 节点 `timeout` 不强制执行：挂死的业务节点 = 整图永久挂死**
 - 位置：`RetryExecutor.java:74-79`（timeout 只进日志与 `NodeContext`）；`DagScheduler.awaitWorkerSignal:182-187`（60s poll 只 WARN 不超时退出）。
@@ -48,10 +49,11 @@
 - 影响：当 U→N、O→N 两条活跃边且 O 可达 U 时，N 不等 U。若 U 自身因条件边永远不会被 `markInactiveBranches` 置终态（其上游迟迟不落定，或 U 的另一条入边条件不满足但 U 一直 PENDING），U 既不跑也不剪 → `allReachedTerminal=false` → 整图判 FAILED，且归因不直观。另外该判定对每个待调度节点的每条上游边各跑一次 DFS（`isReachable:98-112` 为 O(V·E) 每次），大图调度是 O(V²·E) 量级。
 - 建议：把"替代上游"限定为 U 已在某条从 O 出发的活跃路径上（用活跃边做可达性，而非图结构可达）；`isReachable` 预计算传递闭包缓存。增加该场景的最小复现测试。
 
-**M4. `StateStore` 无版本 `save(instance)` 兼容路径静默失去乐观锁**
+**M4. `StateStore` 无版本 `save(instance)` 兼容路径静默失去乐观锁 —— 部分缓解（2026-10-21，随 H2）**
 - 位置：`StateStore.java:31, 44-46`（default 版本转发到无条件 save）。
 - 影响：第三方 store 只实现旧签名时，取消/乐观锁整套机制静默退化为 last-writer-wins，编译期与运行期都没有提示。测试用 `InMemoryStateStore` 正是这种实现。
 - 建议：把带版本 save 提为抽象方法（1.x 至少加默认实现抛 `UnsupportedOperationException` 的选项或 WARN 一次）。
+- 进展：随 H2 新增 `StateStore.supportsVersionedSave()`（默认 false），未做真实版本校验的 store 在首次认领时打一次性 `graph.versionlessStore` WARN，"静默退化"至少运行期可见；INTEGRATION §8.1 契约第 7 条已要求集群实现覆盖为 true 并往返 `ownerToken`。"提为抽象方法"的破坏性变更仍未决策。
 
 ### 低
 
@@ -72,12 +74,12 @@
 ## 四、测试覆盖评估
 
 通过的核心场景：取消冲突、崩溃恢复、SKIPPED 溯源、流水线调度、YAML 校验、版本兼容、JSON store 单进程语义。缺口（对应上文）：
-1. resume-on-FAILED 语义固化（H1）；
-2. 同实例并发 submit/resume 的破坏性验证（H2）；
+1. ~~resume-on-FAILED 语义固化（H1）~~ 已钉（`ResumeTest`）；
+2. ~~同实例并发 submit/resume 的破坏性验证（H2）~~ 已钉（`OwnerClaimTest` 4 例）；
 3. 节点挂死下的调度器行为（H3）；
 4. 替代上游 + 条件边组合导致整图 FAILED 的最小复现（M3）；
-5. `save(instance, expectedVersion)` 默认转发导致乐观锁退化（M4）。
+5. `save(instance, expectedVersion)` 默认转发导致乐观锁退化（M4，已随 H2 补 `supportsVersionedSave()` WARN，仍缺把带版本 save 提为强制项的决策）。
 
 ## 五、建议处理顺序
 
-1. H1（改代码或改文档 + 测试，成本低、误导面大）→ 2. H2（入口最小防御）→ 3. H3（至少文档 + 调度级兜底）→ 4. M2/M4（可观测性与 SPI 契约）→ 5. M1/M3（性能与图语义正确性）→ 6. L 级清理。
+1. ~~H1~~（已修复）→ 2. ~~H2~~（已修复：owner 认领 + 终态落盘权）→ 3. H3（至少文档 + 调度级兜底）→ 4. M2/M4（可观测性与 SPI 契约）→ 5. M1/M3（性能与图语义正确性）→ 6. L 级清理。
