@@ -35,7 +35,10 @@ import java.util.stream.Collectors;
  * - 维护一个就绪队列, 节点所有上游 SUCCESS 时入队
  * - 线程池并发执行, 按空闲槽位持续派发(流水线化, 不等整批); 节点结束立刻 persist
  * - 任一节点 FAILED 时整图 FAILED(后续未跑节点置 SKIPPED)
- * - resume 时跳过 SUCCESS 节点, 续跑 PENDING / FAILED 节点
+ * - resume 时跳过 SUCCESS 节点, 续跑 PENDING、遗留 RUNNING 与带失败溯源标记的 SKIPPED;
+ *   FAILED 是终态、不会被重新调度 —— Engine.resume 入口对残余 FAILED 节点直接抛
+ *   IllegalStateException (硬拒绝, 避免"空转一圈原样 FAILED"的假续跑),
+ *   重跑失败节点或救回兄弟分支都请走 Engine.retry
  *
  * <h2>集群 / per-JVM 约束</h2>
  *

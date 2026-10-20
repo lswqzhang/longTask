@@ -122,6 +122,19 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
 
     @Override
     public TaskInstance resume(String instanceId) {
+        return resumeInternal(instanceId, true);
+    }
+
+    /**
+     * @param rejectFailedNodes true 时 (公开 {@code resume} 入口) 残余 FAILED 节点直接抛
+     *        {@link IllegalStateException}: pushReady 不会重排 FAILED 终态, 放行只会
+     *        "空转一圈、原样落回 FAILED" —— 假续跑与静默失败不可区分, 入口必须硬拒绝.
+     *        {@code retry} 走 false: 它已把目标闭包复位为 PENDING, 闭包外的 FAILED
+     *        保持终态正是定向重试的语义 (SkippedProvenanceTest 钉住);
+     *        需要救回带 {@code __skipped_by_failure__} 标记的兄弟分支时,
+     *        对兄弟节点 id 调一次 {@code retry} 即可 (recoverInterrupted 会连带复位所有标记节点).
+     */
+    private TaskInstance resumeInternal(String instanceId, boolean rejectFailedNodes) {
         try {
             TaskInstance instance = store.load(instanceId).orElseThrow(() ->
                     new IllegalArgumentException("Instance not found: " + instanceId));
@@ -144,6 +157,13 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
                 }
                 store.save(instance, instance.loadedVersion());
                 instance.setLoadedVersion(instance.version());
+            }
+            // H1: FAILED 是终态、pushReady 不重排, 放行的"续跑"只会空转一圈原样落回 FAILED,
+            // 与静默失败不可区分 → 入口硬拒绝. 放在取消清理之后: cancel→resume 场景的
+            // RUNNING/FAILED 已被复位, 不属于残余 FAILED. retry 的定向闭包语义
+            // (闭包外 FAILED 保持终态) 由 rejectFailedNodes=false 保住, 见 resumeInternal.
+            if (rejectFailedNodes) {
+                requireNoFailedNodes(instanceId, instance);
             }
             scheduler.recoverInterrupted(instance);
             return scheduler.run(instance, graph);
@@ -169,7 +189,25 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
         instance.setOverall(NodeStatus.PENDING);
         store.save(instance, instance.loadedVersion());
         instance.setLoadedVersion(instance.version());
-        return resume(instanceId);
+        return resumeInternal(instanceId, false);
+    }
+
+    /**
+     * resume 入口的残余 FAILED 检查. 抛异常前不 mutate、不落盘: 拒绝必须是无副作用的.
+     */
+    private static void requireNoFailedNodes(String instanceId, TaskInstance instance) {
+        java.util.List<String> failedNodes = instance.nodeStatusMap().entrySet().stream()
+                .filter(e -> e.getValue() == NodeStatus.FAILED)
+                .map(java.util.Map.Entry::getKey)
+                .sorted()
+                .toList();
+        if (!failedNodes.isEmpty()) {
+            throw new IllegalStateException("Instance " + instanceId + " has FAILED terminal nodes "
+                    + failedNodes + ": resume() does not reschedule them (pushReady skips FAILED), so it "
+                    + "would only spin and land back on FAILED. Use retry(instanceId, nodeId) to reset a "
+                    + "failed node (and its downstream), or retry(instanceId, siblingNodeId) on a marked-"
+                    + "SKIPPED sibling you want to rescue; recoverInterrupted resets all marked siblings too.");
+        }
     }
 
     private StateGraph loadGraph(TaskInstance instance) {

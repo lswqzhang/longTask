@@ -62,10 +62,20 @@ public interface LongTaskEngine {
     /** 异步提交. */
     Future<TaskInstance> submitAsync(String yamlPath, String instanceId, State initial);
 
-    /** 从持久化恢复并续跑. */
+    /**
+     * 从持久化恢复并续跑: 重跑被打断的 RUNNING / PENDING 节点与带 {@code __skipped_by_failure__}
+     * 标记的 SKIPPED 节点. FAILED 是终态、不在重调度范围内 —— 若实例残余 FAILED 节点,
+     * 直接抛 {@link IllegalStateException} 且不改任何落盘状态 (空转一圈原样 FAILED 的
+     * "假续跑"会被拒绝, 而不是静默返回). 重跑失败节点、或救回带标记的兄弟分支, 都用
+     * {@link #retry(String, String)}.
+     */
     TaskInstance resume(String instanceId);
 
-    /** 单节点重跑并续下游. */
+    /**
+     * 单节点重跑并续下游: 把目标节点及其传递下游复位为 PENDING 后进入续跑调度.
+     * 复位范围是闭包内, 与目标无上下游关系的兄弟分支保持原状态 (带标记的 SKIPPED 兄弟
+     * 会由恢复逻辑一并复位重跑); 闭包外的 FAILED 节点保持终态.
+     */
     TaskInstance retry(String instanceId, String nodeId);
 
     /** 查询当前状态(不触发执行). */
