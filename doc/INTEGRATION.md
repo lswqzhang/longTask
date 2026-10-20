@@ -537,6 +537,17 @@ TaskInstance ti = engine.resume("order-2025-001");
 
 > 超时终态是节点 `FAILED`：`resume` 会对残余 FAILED 硬拒绝（§6.5），恢复一律走 `retry(instanceId, nodeId)`。
 
+### 6.7 检查点落盘失败与幂等（M2）
+
+节点状态每次跃迁都会做一次"检查点落盘"（`mutateAndCheckpoint`：先改内存、后写 store）。如果写 store 失败（磁盘满、NFS 抖动、自定义 `StateStore` 抛错），框架的口径是：**绝不静默、绝不伪装成业务失败，终态由收尾的 `persistFinal` 兜底**：
+
+- 节点**业务失败**但 FAILED 检查点写不进 → ERROR `node.failed.persist_error`；内存终态保留，随 `persistFinal` 落盘。
+- 节点**成功**但 SUCCESS 检查点写不进 → ERROR `node.success.persist_error`，节点判 `FAILED`，error 文案为 `CheckpointPersistException: node succeeded but checkpoint persist failed: <原因>` —— "写不进盘"与"业务失败"在数据上可区分。注意此时节点的 `stateUpdates` 已进共享 State：resume 重跑会把 putAll 再执行一遍。
+- **协调线程**自有落盘（超时判弃终态、剪枝 SKIPPED）写不进 → ERROR `scheduler.persistDegraded`，调度照常推进，不被单次落盘失败击穿。
+- 若连 `persistFinal` 也写不进 → `submit`/`resume` 原样上抛异常，磁盘滞留 `overall=RUNNING`（节点可能已带 FAILED+error）。此时实例仍可按 §6.5 由 `resume` 复位重跑。
+
+**因此：业务节点必须幂等。** 落盘失败窗口内的崩溃、超时判弃后的僵尸副作用、成功路径的 stateUpdates 重放，三种形态都可能让同一节点逻辑执行两次——写外部系统时以 `instanceId + nodeId` 做幂等键是推荐做法。
+
 ---
 
 ## 7. 配置参考
@@ -852,7 +863,9 @@ logback / log4j2 配 `%X{instanceId}` / `%X{nodeId}` 即可在日志中自动带
 | `node.success` | 节点 SUCCESS | nodeId, attempt, durationMs |
 | `node.retry` | RetryableException 且还有重试次数 | nodeId, attempt, nextAttempt, backoffMs, cause |
 | `node.failed` | 重试耗尽 / 非重试异常 / 节点抛 `Error` | nodeId, attempts, durationMs, stackHash, cause |
-| `node.failed.persist_error` | 失败落盘时 checkpoint 抛非取消异常（节点状态保持原样，由调度器决策） | nodeId, cause |
+| `node.failed.persist_error` | 失败落盘时 checkpoint 抛非取消异常（ERROR，§6.7） | instanceId, nodeId, attempt, cause（内存 FAILED 保留，由 persistFinal 兜底落盘） |
+| `node.success.persist_error` | 节点体成功但 SUCCESS 检查点落盘失败（ERROR，§6.7） | instanceId, nodeId, attempt, cause（节点判 FAILED，error 文案带 `CheckpointPersistException` 归因） |
+| `scheduler.persistDegraded` | 协调线程自有落盘失败：超时判弃终态或剪枝 SKIPPED 写不进（ERROR，§6.7） | instanceId, nodeId, op(`timeoutAbandon`/`branchPruned`), cause（调度照常推进，终态由 persistFinal 收口） |
 | `graph.finalCheckpointConflict` | 整图收尾检查点撞乐观锁，重放基线后重试（见 §10.2；holder 为外人令牌时走 `graph.finalClaimLost`，不重试） | instanceId, attempt, expectedVersion, actualVersion |
 | `graph.claimConflict` | 派发前 owner 认领写撞锁——另一调度器持有该实例，拒绝派发任何节点后原样上抛（§4.4/§9.6） | instanceId, expectedVersion, actualVersion |
 | `graph.finalClaimLost` | 终态落盘撞锁且最新快照 holder 是他人 `ownerToken`（已被 takeover），放弃终态写上抛 | instanceId, expectedVersion, actualVersion |

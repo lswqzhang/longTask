@@ -9,7 +9,7 @@
 
 框架结构清晰：API 模型（StateGraph/TaskInstance/State）、解析（YamlGraphParser）、调度（DagScheduler+RetryExecutor）、存储 SPI（StateStore + JsonFileStateStore）分层合理，owner-JVM 契约、取消传播、SKIPPED 溯源、乐观锁重试等关键语义都有注释和设计文档（doc/DESIGN.md）背书。近几轮"加固"提交修复了一批真实并发缺陷（终态落盘基线重放、Throwable 兜底、dispatch/worker 池分离防自死锁、sidecar FileLock、safeName 折名碰撞拒绝），测试覆盖了取消冲突、resume、断点续跑、流水线调度等主路径。
 
-剩余风险集中在两类：~~**多入口对"同一实例被并发执行"没有防御**（与集群前提耦合）~~（H2 已修：owner 认领 + 终态落盘权），以及~~**少数"静默失效"路径**~~（H1 resume 语义、H3 超时强制执行均已修；仍存留持久化异常被 WARN 吞掉的 M2）。
+剩余风险集中在两类：~~**多入口对"同一实例被并发执行"没有防御**（与集群前提耦合）~~（H2 已修：owner 认领 + 终态落盘权），以及~~**少数"静默失效"路径**~~（H1 resume 语义、H3 超时强制执行、~~M2 持久化异常吞掉~~均已修）。
 
 ## 二、发现清单
 
@@ -40,10 +40,11 @@
 - 影响：所有并发 worker 的状态变更被最慢一次落盘串行化；NFS/慢盘上吞吐显著退化。两层锁（实例 monitor → store monitor/文件锁）目前方向一致、无反向持锁路径，暂无死锁证据，但任何新代码在 store 回调实例同步方法（如 `Snapshot.of` 改为调用同步 getter）时会引入死锁面。
 - 建议：缩小临界区——锁内只做 mutation 并拷贝出 Snapshot，落盘移到锁外；或改为"每实例单写者队列"。
 
-**M2. checkpoint 失败路径吞掉持久化异常，失败落盘依赖最后一搏**
+**M2. checkpoint 失败路径吞掉持久化异常，失败落盘依赖最后一搏 —— 已修复（2026-10-21）**
 - 位置：`RetryExecutor.markFailed:129-132`（persistError 仅 WARN，节点保留内存态）；成功路径 `RetryExecutor:81-87`（`stateUpdates` 已写入共享 State 后 checkpoint 才抛）。
 - 影响：FAILED/error 只能靠 `persistFinal` 基线重放落盘；若该次也失败（store 持续写不进），节点在 store 侧停在 RUNNING、error 信息只剩日志——resume 时经 `recoverInterrupted` 复位重跑，业务侧若依赖 error 表做告警会漏。成功路径"状态已更新但节点终态未落"的中间态，resume 重跑后会把 putAll 再执行一遍，业务需幂等（文档未强调）。
 - 建议：`markFailed` 对 persistError 至少升级为 ERROR 级并带节点上下文；DESIGN.md 补一节"checkpoint 失败后 State 与节点状态可能不一致，节点必须幂等"。
+- 修复记录（2026-10-21，三个决策点均按推荐：判 FAILED / 不加重试落盘 / 协调线程容错）：① `markFailed` 的 persistError 由 WARN 升 **ERROR**（`node.failed.persist_error` 带 `instanceId/nodeId/attempt/cause`），注释修正为"mutation 先于 checkpoint 执行、内存已 FAILED"；② 成功路径检查点单独归因——写不进即 ERROR `node.success.persist_error` + 判 FAILED，error 文案 `CheckpointPersistException: node succeeded but checkpoint persist failed: <cause>`，与业务失败在数据上可区分（包内私有 `CheckpointPersistFailure` 包装保证不再进业务失败分支；取消照旧转 `TaskCancelledException`）；③ 补上 H3 引入的两处协调线程裸落盘——判弃终态与剪枝 SKIPPED 写不进只 ERROR `scheduler.persistDegraded` 降级继续，协调线程（全图唯一收敛路径）不再被单次落盘失败击穿；④ DESIGN 新增 §4.7「检查点失败语义」、INTEGRATION 新增 §6.7（**节点必须幂等**升格为硬要求，含 stateUpdates 重放依据），日志表两处同步。残留（如实记录，非缺陷）：`persistFinal` 也失败时磁盘滞留 RUNNING、异常上抛——窗口内进程崩溃按 RUNNING 复位重跑。`CheckpointFailureTest` 4 例用谓词化 FlakyStore 钉住四条路径。
 
 **M3. `isAlternativeUpstream` 启发式可让整图永久 FAILED**
 - 位置：`DagScheduler.java:253, 271-283`；配合 `allReachedTerminal:315-321`。
@@ -83,4 +84,4 @@
 
 ## 五、建议处理顺序
 
-1. ~~H1~~（已修复）→ 2. ~~H2~~（已修复：owner 认领 + 终态落盘权）→ 3. ~~H3~~（已修复：per-attempt 超时强制，中断→判弃）→ 4. M2/M4（可观测性与 SPI 契约）→ 5. M1/M3（性能与图语义正确性）→ 6. L 级清理。
+1. ~~H1~~（已修复）→ 2. ~~H2~~（已修复：owner 认领 + 终态落盘权）→ 3. ~~H3~~（已修复：per-attempt 超时强制，中断→判弃）→ 4. ~~M2~~（已修复：落盘失败可见 + 归因分离 + 协调线程容错）/ M4（可观测性与 SPI 契约，M4 剩"提为强制项"决策）→ 5. M1/M3（性能与图语义正确性）→ 6. L 级清理。

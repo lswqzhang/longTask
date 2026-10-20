@@ -26,7 +26,7 @@
 1. [模块结构](#1-模块结构)
 2. [Demo 流程 DAG（flow.yaml）](#2-demo-流程-dagflowyaml)
 3. [节点状态与转移](#3-节点状态与转移)
-4. [引擎执行循环](#4-引擎执行循环)（含条件路由、乐观锁、协作式取消、超时强制执行）
+4. [引擎执行循环](#4-引擎执行循环)（含条件路由、乐观锁、协作式取消、超时强制执行、检查点失败语义）
 5. [SPI 契约](#5-spi-契约)
 6. [重试与退避](#6-重试与退避)
 7. [持久化与恢复](#7-持久化与恢复)
@@ -382,6 +382,33 @@ enforceTimeouts():                                // 每轮 awaitWorkerSignal �
 
 与既有语义的接缝：超时终态是节点 FAILED（走 H1 的路——`resume` 硬拒绝、`retry(nodeId)` 复位重跑）；判弃写与运行中检查点一样可被跨进程取消转成 `TaskCancelledException`；`timeoutEnforcement=false`（`longtask.scheduler.timeout-enforcement`）整体退回声明性行为，包括 60s 满窗等待。
 
+### 4.7 检查点失败语义（M2）
+
+`TaskInstance.mutateAndCheckpoint` 是"**先改内存、后落盘**"：checkpoint 一抛，内存已是新终态、盘上还停在旧态。框架对此的统一口径——**落盘失败绝不静默、绝不伪装成业务失败，终态收敛依赖 `persistFinal` 兜底**：
+
+```text
+worker 侧 (RetryExecutor):
+  markFailed 的 FAILED 检查点写不进 → ERROR node.failed.persist_error(带全上下文)
+      内存 FAILED 保留 → persistFinal 收尾统一落盘
+  节点成功但 SUCCESS 检查点写不进   → ERROR node.success.persist_error
+      fail-fast 判 FAILED, error 文案 = "CheckpointPersistException: node succeeded but
+      checkpoint persist failed: <cause>" —— persist 失败与业务失败在数据上可区分
+协调线程侧 (DagScheduler):
+  判弃终态写 / 剪枝 SKIPPED 写不进  → ERROR scheduler.persistDegraded 后继续调度
+      协调线程是全图唯一收敛路径, 单次落盘失败只能降级、不能把它炸掉
+兜底也失败时 (persistFinal 抛):
+  submit/resume 原样上抛异常, 磁盘滞留 RUNNING（节点可能已带 FAILED+error, overall 停在 RUNNING）
+  → resume 时 recoverInterrupted 复位重跑
+```
+
+**节点必须幂等——这是硬要求，不是建议**。两个已被测试钉住的形态（`CheckpointFailureTest`）：
+
+- 业务 FAILED 检查点写不进：返回对象与磁盘终态仍齐全（persistFinal 兜底），但中间存在"内存 FAILED / 磁盘 RUNNING"的分歧窗口，进程若在窗口内崩溃即按 RUNNING 复位重跑；
+- 成功路径检查点写不进：`stateUpdates` 的 `putAll` 在落盘前**已经进了共享 State**（mutation 先于 checkpoint 执行），判 FAILED 后 resume 重跑该节点会把 `putAll` 再执行一遍——外部副作用与状态键都可能被写两次。
+
+取消语义不受影响：检查点检出取消标记照旧转 `TaskCancelledException`，不做 persist 归因。
+`CheckpointPersistFailure` 是 `RetryExecutor` 的包内私有包装，只用于把成功路径从外层"业务失败"归因链里摘出来，不对业务代码暴露。
+
 ---
 
 ## 5. SPI 契约
@@ -572,6 +599,7 @@ resumeInternal(id, rejectFailed=false)   // 复用恢复 + 调度循环，绕过
 | `LoggingTest` / `BadCaseLogTest` | `node.start / node.success / graph.start / graph.success` 事件；失败路径 `node.failed` + `BAD_CASE` Marker；重试耗尽的 error 文本可见。 |
 | `RuntimeHardeningTest` | 12 例：`retry` 重置目标及传递下游；条件边只激活匹配分支（`pass=SUCCESS`/`fail=SKIPPED`）；并行检查点落盘仍有效且 attempts 可见；同版本但 YAML 变更后 `resume` 被拒；遗留 `RUNNING` 被 `resume` 归一为 PENDING 后续跑（篡改快照后必须 `store.save` 才生效）；取消在节点安全检查点生效（`overall=FAILED`、下游 `SKIPPED`、`__cancel__` 标记）；取消空闲实例后 `CancellationRegistry.isCancelled` 仍为 `false`（静态表不泄漏）；节点抛 `Error` 后该节点 `FAILED` + `nodeErrors` 有文本、下游 `SKIPPED`、整图 `FAILED`；`submit`/`resume` 原样抛 `IncompatibleGraphVersionException`、`IllegalStateException`（不再裹 `RuntimeException`）；无取消标记的乐观锁冲突原样上抛 `OptimisticLockException`；终态检查点重放有 5 次预算（用尽后上抛，不会无限重试）；取消与冲突争抢下终态仍落盘（store 里不留 `RUNNING`、`__cancel__` 可见）。 |
 | `OwnerClaimTest` | 4 例（H2 owner 认领）：认领写撞锁时零节点派发、零快照落盘；运行中被 takeover（外部改写 `ownerToken` 并推进版本）后终态写被放弃（`graph.finalClaimLost`）且 `submit` 上抛 `OptimisticLockException`、磁盘保留接管者状态；遗留死 `ownerToken` 的崩溃快照可被 `resume` 认领接管并换新 token 跑完；串行重复 `submit` 认领不自撞、幂等返回 SUCCESS（每次换新 token、不重跑节点）。 |
+| `CheckpointFailureTest` | 4 例（M2 检查点落盘失败）：用谓词化 FlakyStore（命中快照形态时模拟 IO 抛错）钉住——业务 FAILED 检查点写不进时 persistFinal 兜底落全终态与 error；成功路径检查点写不进时判 FAILED 且文案带 `CheckpointPersistException` 归因、`stateUpdates` 已随终态落盘（幂等硬依据）；协调线程判弃落盘失败只降级不卡死、整图照常收敛；persistFinal 也失败时磁盘滞留 RUNNING 且异常原样上抛。 |
 | `TimeoutEnforcementTest` | 4 例（H3 超时强制）：可中断节点在 `timeout+grace` 内经 interrupt 走常规 FAILED（error 为 `InterruptedException` 文本）；吞中断僵尸节点在 `500ms+2s` 窗口内判弃、`submit` 收敛 FAILED（磁盘 error 含 `TimeoutException/abandoned`），僵尸放行后迟到 SUCCESS 被拒——store 版本与终态纹丝不动；心跳按 attempt 刷新使 3×400ms 重试在 `timeout: 700` 下正常跑满 3 次并 SUCCESS；`timeout-enforcement=false` 时 1.3s 慢节点（声明 500ms）不受任何裁决照常 SUCCESS。 |
 | `SkippedProvenanceTest` | 4 例：兄弟分支因上游失败被标 `__skipped_by_failure__` 后，`retry(失败节点)` 能把它救回并跑到 SUCCESS（标记随快照落盘，换 JVM 同样可辨）；条件边剪枝产生的 SKIPPED **不**被 `resume` 复活；取消后 `resume` 重跑从未执行的节点；只重试下游且上游仍 FAILED 时实例停在 PENDING、不留过期的跳过声明。 |
 | `JsonFileStoreEngineTest` | 2 例：把引擎接到生产 `JsonFileStateStore` 上跑（此前引擎级零覆盖）—— 软取消返回 `FAILED` 实例且磁盘上不留 `RUNNING`；崩溃态（节点停在 `RUNNING`）从文件快照 `resume` 后跑完且不留 `RUNNING`。 |
@@ -633,7 +661,9 @@ Demo 节点用 Log4j2 `BAD_CASE` Marker 标记关键错误路径，可由 `Loggi
 | `node.success` | 节点 SUCCESS | `nodeId, attempt, durationMs` |
 | `node.retry` | `RetryableException` 且还有重试次数 | `nodeId, attempt, nextAttempt, backoffMs, cause` |
 | `node.failed` | 非重试异常、重试耗尽、或节点抛 `Error` | `nodeId, attempts, durationMs, stackHash, cause` + stack |
-| `node.failed.persist_error` | 失败落盘时 checkpoint 抛非取消异常 | `nodeId, cause`（状态保持原样，交由调度器决策） |
+| `node.failed.persist_error` | 失败落盘时 checkpoint 抛非取消异常（ERROR，M2） | `instanceId, nodeId, attempt, cause`（内存 FAILED 保留，由 persistFinal 兜底落盘；旧版此处是 WARN，已升级） |
+| `node.success.persist_error` | 节点体成功但 SUCCESS 检查点落盘失败（ERROR，M2） | `instanceId, nodeId, attempt, cause`（节点判 FAILED，error 文案带 `CheckpointPersistException` 归因，§4.7） |
+| `scheduler.persistDegraded` | 协调线程自有落盘（超时判弃终态 / 剪枝 SKIPPED）失败（ERROR，M2） | `instanceId, nodeId, op(timeoutAbandon \| branchPruned), cause`（裁决照常推进，终态由 persistFinal 收口） |
 | `engine.submit.graphValidation` / `engine.submit.error` | `submit` 抛错 | `msg`（+ stack） |
 | `engine.resume.error` | `resume` 抛错 | `msg`（+ stack） |
 | `store.fileLockUnsupported` | sidecar 咨询锁打不开（NFS / 受限挂载），一次性降级 | `dir, cause` |
