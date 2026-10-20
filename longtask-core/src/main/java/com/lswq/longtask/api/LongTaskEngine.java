@@ -66,7 +66,11 @@ import java.util.concurrent.Future;
  */
 public interface LongTaskEngine {
 
-    /** 阻塞至完成, 返回最终 TaskInstance. */
+    /**
+     * 阻塞至完成, 返回最终 TaskInstance.
+     * 节点 timeout 按 attempt 强制执行 (DESIGN §4.6): 挂死节点会被中断/判弃, 本调用不会因
+     * 单个节点不返回而永久阻塞; 判弃的节点终态是 FAILED, 恢复走 {@link #retry(String, String)}.
+     */
     TaskInstance submit(String yamlPath, String instanceId, State initial);
 
     /** 异步提交. */

@@ -57,12 +57,23 @@ public final class DefaultLongTaskEngine implements LongTaskEngine {
      */
     public DefaultLongTaskEngine(StateStore store, NodeRegistry registry, VersionResolver versionResolver,
                                  ExecutorService nodeExecutor, int parallelism, YamlGraphParser parser) {
+        this(store, registry, versionResolver, nodeExecutor, parallelism, parser, true);
+    }
+
+    /**
+     * @param timeoutEnforcement false 时节点的 {@code timeout} 退回纯声明性元数据
+     *                           (H3 之前的行为: 挂死节点会无限占用调度槽位).
+     */
+    public DefaultLongTaskEngine(StateStore store, NodeRegistry registry, VersionResolver versionResolver,
+                                 ExecutorService nodeExecutor, int parallelism, YamlGraphParser parser,
+                                 boolean timeoutEnforcement) {
         this.store = store;
         this.registry = registry;
         this.versionResolver = versionResolver;
         this.parser = parser;
         this.dispatchExecutor = newCachedDispatchPool();
-        this.scheduler = new DagScheduler(store, registry, versionResolver, nodeExecutor, parallelism);
+        this.scheduler = new DagScheduler(store, registry, versionResolver, nodeExecutor, parallelism,
+                timeoutEnforcement);
     }
 
     private static ExecutorService newCachedDispatchPool() {

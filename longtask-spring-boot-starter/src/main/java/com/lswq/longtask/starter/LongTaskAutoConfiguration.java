@@ -86,6 +86,7 @@ public class LongTaskAutoConfiguration {
                                          YamlGraphParser yamlGraphParser,
                                          LongTaskProperties props) {
         return new DefaultLongTaskEngine(store, registry, versionResolver,
-                longTaskExecutor, props.getExecutor().getMaxPoolSize(), yamlGraphParser);
+                longTaskExecutor, props.getExecutor().getMaxPoolSize(), yamlGraphParser,
+                props.getScheduler().isTimeoutEnforcement());
     }
 }

@@ -24,11 +24,11 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 /**
@@ -40,6 +40,9 @@ import java.util.stream.Collectors;
  *   FAILED 是终态、不会被重新调度 —— Engine.resume 入口对残余 FAILED 节点直接抛
  *   IllegalStateException (硬拒绝, 避免"空转一圈原样 FAILED"的假续跑),
  *   重跑失败节点或救回兄弟分支都请走 Engine.retry
+ * - 节点 timeout 按 attempt 强制执行(H3): 超期先 Future.cancel(true) 中断,
+ *   宽限期(2s)后仍未交信号则判弃 —— 调度器替节点落 FAILED(timeout)、整图收敛,
+ *   僵尸 worker 之后的落盘被 persistGuarded 拒绝(外部副作用可能仍在跑, 节点须幂等)
  *
  * <h2>集群 / per-JVM 约束</h2>
  *
@@ -63,21 +66,35 @@ public final class DagScheduler {
     /** store 无版本校验时的一次性 WARN 标记: 认领防御失效必须可见, 但不能刷屏. */
     private static final AtomicBoolean VERSIONLESS_WARNED = new AtomicBoolean(false);
 
+    /** H3 超时裁决: interrupt 之后给节点体的宽限期, 仍未交信号则判弃. */
+    private static final long TIMEOUT_GRACE_NANOS = TimeUnit.SECONDS.toNanos(2);
+
+    /** 无在途截止期时的常规等待窗口, 也是 scheduler.noSignal WARN 的判定门槛. */
+    private static final long NO_SIGNAL_WAIT_MS = 60_000L;
+
     private final StateStore store;
     private final NodeRegistry registry;
     private final RetryExecutor retryExecutor;
     private final VersionResolver versionResolver;
     private final ExecutorService executor;
     private final int parallelism;
+    /** false 时 timeout 回到纯声明性元数据 (H3 之前的行为), 调度器不做任何裁决. */
+    private final boolean timeoutEnforcement;
 
     public DagScheduler(StateStore store, NodeRegistry registry, VersionResolver versionResolver,
                         ExecutorService executor, int parallelism) {
+        this(store, registry, versionResolver, executor, parallelism, true);
+    }
+
+    public DagScheduler(StateStore store, NodeRegistry registry, VersionResolver versionResolver,
+                        ExecutorService executor, int parallelism, boolean timeoutEnforcement) {
         this.store = store;
         this.registry = registry;
         this.retryExecutor = new RetryExecutor(registry);
         this.versionResolver = versionResolver;
         this.executor = executor;
         this.parallelism = Math.max(1, parallelism);
+        this.timeoutEnforcement = timeoutEnforcement;
     }
 
     /**
@@ -106,7 +123,9 @@ public final class DagScheduler {
         AtomicBoolean failed = new AtomicBoolean(false);
         ConcurrentLinkedQueue<GraphNode> ready = new ConcurrentLinkedQueue<>();
         Set<String> scheduled = ConcurrentHashMap.newKeySet();
-        AtomicInteger inFlight = new AtomicInteger();
+        // H3: 在途节点从"计数"升级为"句柄表" —— 超时裁决需要 future/deadline, 放弃等待需要
+        // 把僵尸 worker 从在途集合剔除而不误减计数.
+        Map<String, NodeHandle> handles = new ConcurrentHashMap<>();
         BlockingQueue<Object> workerDone = new LinkedBlockingQueue<>();
         pushReady(instance, graph, ready, scheduled);
 
@@ -114,32 +133,37 @@ public final class DagScheduler {
         // 其下游随即进入 ready 并被派发 —— 慢节点不再拖住同批快节点的下游.
         while (true) {
             if (failed.get()) {
-                while (inFlight.get() > 0) {
-                    awaitWorkerSignal(instance, inFlight, workerDone);
+                while (liveWorkers(handles) > 0) {
+                    awaitWorkerSignal(instance, handles, workerDone, failed);
                 }
                 break;
             }
 
-            int slots = parallelism - inFlight.get();
+            int slots = parallelism - liveWorkers(handles);
             List<GraphNode> batch = new ArrayList<>();
             if (slots > 0) {
                 GraphNode n;
                 while (batch.size() < slots && (n = ready.poll()) != null) batch.add(n);
             }
             if (batch.isEmpty()) {
-                if (inFlight.get() == 0) break;
-                awaitWorkerSignal(instance, inFlight, workerDone);
+                if (liveWorkers(handles) == 0) break;
+                awaitWorkerSignal(instance, handles, workerDone, failed);
                 continue;
             }
 
             for (GraphNode node : batch) {
                 if (failed.get()) break;
-                inFlight.incrementAndGet();
+                NodeHandle h = new NodeHandle(node.id(), node.timeout().toMillis(), timeoutEnforcement);
+                handles.put(node.id(), h);
                 try {
-                    executor.submit(() -> {
+                    h.future = executor.submit(() -> {
+                        // 清掉前一个任务被 cancel(true) 后可能残留在池线程上的中断标记,
+                        // 避免"上一次超时的刀"砍到本不该受影响的下一次尝试.
+                        Thread.interrupted();
                         try {
-                            retryExecutor.runNode(instance, graph, instance.state(), node.id(), () -> persist(instance));
-                            if (!failed.get()) {
+                            retryExecutor.runNode(instance, graph, instance.state(), node.id(),
+                                    () -> persistGuarded(instance, h));
+                            if (!failed.get() && !h.abandoned.get()) {
                                 markInactiveBranches(instance, graph);
                                 pushReady(instance, graph, ready, scheduled);
                             }
@@ -149,13 +173,13 @@ public final class DagScheduler {
                             failed.set(true);
                             log.error("graph.nodeFailure nodeId={} cause={}", node.id(), t.toString());
                         } finally {
-                            inFlight.decrementAndGet();
+                            h.finished.set(true);
                             workerDone.offer(DONE_SIGNAL);
                         }
                     });
                 } catch (RejectedExecutionException rejected) {
-                    // 线程池已关闭: 必须回滚在途计数, 否则协调线程永远等不到信号.
-                    inFlight.decrementAndGet();
+                    // 线程池已关闭: 必须撤下句柄, 否则协调线程永远等不到信号.
+                    handles.remove(node.id());
                     failed.set(true);
                     log.error("graph.submitRejected instanceId={} nodeId={} cause={}",
                             instance.instanceId(), node.id(), rejected.getMessage());
@@ -163,6 +187,10 @@ public final class DagScheduler {
                 }
             }
         }
+        // 僵尸节点可能在放弃后才把 SUCCESS 写回共享实例 (内存态): 收尾前按放弃名单强制改回
+        // FAILED(timeout), 让 persistFinal 落的是裁决结果. 与 persistFinal 序列化之间仅剩
+        // 微秒级窗口, 磁盘侧另有 persistGuarded 拒写兜底 (见方法注释).
+        reassertAbandoned(instance, handles);
         log.info("graph.runComplete instanceId={} statuses={}", instance.instanceId(),
                 nodeStatusSummary(instance));
 
@@ -187,14 +215,141 @@ public final class DagScheduler {
     }
 
     /**
-     * 等待任意一个 worker 结束. 超时只为兜住"信号丢失"这类理论缺陷 —— 超时后回到主循环重新
-     * 检查在途数, 不会静默永久阻塞.
+     * 有界等待 worker 信号: 等待窗口收缩到最近的节点超时截止期 (H3), 每轮返回前做一次
+     * 超时裁决 ({@link #enforceTimeouts}). 60s 无信号且无在途截止期才是 {@code noSignal}
+     * 异常形态; 存在近截止期时短轮询属正常, 不刷屏.
      */
-    private void awaitWorkerSignal(TaskInstance instance, AtomicInteger inFlight,
-                                   BlockingQueue<Object> signals) throws InterruptedException {
-        if (signals.poll(60, TimeUnit.SECONDS) == null && inFlight.get() > 0) {
-            log.warn("scheduler.noSignal instanceId={} inFlight={}", instance.instanceId(), inFlight.get());
+    private void awaitWorkerSignal(TaskInstance instance, Map<String, NodeHandle> handles,
+                                   BlockingQueue<Object> signals, AtomicBoolean failed)
+            throws InterruptedException {
+        long waitMs = enforceTimeouts(instance, handles, failed);
+        if (signals.poll(waitMs, TimeUnit.MILLISECONDS) == null
+                && waitMs >= NO_SIGNAL_WAIT_MS && liveWorkers(handles) > 0) {
+            log.warn("scheduler.noSignal instanceId={} inFlight={}",
+                    instance.instanceId(), liveWorkers(handles));
         }
+    }
+
+    /**
+     * 对超期的在途节点执行两步裁决, 返回下一轮建议等待毫秒数.
+     * 第一拍: 超过 attempt 截止期 → WARN {@code node.timeout.interrupt} + {@code future.cancel(true)},
+     * 给可响应中断的节点体面失败的机会 (走常规 markFailed 路径).
+     * 第二拍: 宽限期内仍没交信号 → 判弃: 节点直接写 FAILED(timeout), 从在途集合剔除,
+     * 僵尸之后的任何落盘被 {@link #persistGuarded} 拒绝.
+     */
+    private long enforceTimeouts(TaskInstance instance, Map<String, NodeHandle> handles, AtomicBoolean failed) {
+        long now = System.nanoTime();
+        long waitMs = NO_SIGNAL_WAIT_MS;
+        for (NodeHandle h : handles.values()) {
+            if (h.settled()) continue;
+            long due = h.interruptedAtNanos < 0 ? h.deadlineNanos : h.interruptedAtNanos + TIMEOUT_GRACE_NANOS;
+            if (now >= due) {
+                fireNodeTimeout(instance, h, failed, now);
+                if (!h.abandoned.get()) {
+                    // 第一拍 interrupt 刚发出: 本轮回调里该句柄的下一到期点 = 宽限期终点,
+                    // 必须立刻收缩等待窗口 —— 否则僵尸(永不交信号)会把第二拍拖满 60s 常规窗口.
+                    waitMs = Math.min(waitMs, TIMEOUT_GRACE_NANOS / 1_000_000L);
+                }
+            } else {
+                waitMs = Math.min(waitMs, Math.max(1L, (due - now) / 1_000_000L));
+            }
+        }
+        // 本轮可能刚判弃: 已无人在途可等时窗口归零, 让主循环立刻重查收敛, 不再空等满窗口.
+        if (liveWorkers(handles) == 0) return 0L;
+        return waitMs;
+    }
+
+    private void fireNodeTimeout(TaskInstance instance, NodeHandle h, AtomicBoolean failed, long now) {
+        if (h.interruptedAtNanos < 0) {
+            h.interruptedAtNanos = now;
+            log.warn("node.timeout.interrupt instanceId={} nodeId={} timeoutMs={} cause={}",
+                    instance.instanceId(), h.nodeId, h.timeoutMillis,
+                    "attempt exceeded declared timeout; interrupt sent, grace 2000ms");
+            Future<?> f = h.future;
+            if (f != null) f.cancel(true);
+            return;
+        }
+        h.abandoned.set(true);
+        failed.set(true);
+        log.warn("node.timeout.abandoned instanceId={} nodeId={} timeoutMs={} cause={}",
+                instance.instanceId(), h.nodeId, h.timeoutMillis,
+                "no signal within grace after interrupt; node abandoned, worker thread may still be running");
+        // 先让 failed 生效再落终态: 阻断僵尸 worker 的下游派发 (worker 侧同时查 h.abandoned).
+        String cause = "TimeoutException: node exceeded " + h.timeoutMillis
+                + "ms; interrupted and abandoned (side effects may still be running)";
+        instance.mutateAndCheckpoint(() -> {
+            instance.setError(h.nodeId, cause);
+            instance.setNodeStatus(h.nodeId, NodeStatus.FAILED);
+        }, () -> persistCheckpoint(instance));
+    }
+
+    /**
+     * 僵尸兜底: 放弃后共享实例仍可能被僵尸 worker 翻成 SUCCESS (mutate 不受落盘拒绝影响),
+     * 收尾前按放弃名单强制改回 FAILED(timeout 文本). 与 {@code persistFinal} 序列化之间
+     * 残留微秒级窗口 —— 磁盘一致性由 {@link #persistGuarded} 拒写守住, 这里守返回对象内存态.
+     */
+    private void reassertAbandoned(TaskInstance instance, Map<String, NodeHandle> handles) {
+        for (NodeHandle h : handles.values()) {
+            if (!h.abandoned.get()) continue;
+            if (instance.statusOf(h.nodeId) != NodeStatus.FAILED) {
+                instance.setError(h.nodeId, h.causeText);
+                instance.setNodeStatus(h.nodeId, NodeStatus.FAILED);
+            }
+        }
+    }
+
+    /**
+     * 需等待的在途 worker 数 (H3 放弃语义): worker 只有没跑完且**未被放弃**才算在途 ——
+     * 僵尸的最终信号既不需要也不该等 (等一个永不返回的节点会把排水循环拖成 60s/轮).
+     * 原 AtomicInteger inFlight 即此语义的计数版.
+     */
+    private static int liveWorkers(Map<String, NodeHandle> handles) {
+        int n = 0;
+        for (NodeHandle h : handles.values()) if (!h.finished.get() && !h.abandoned.get()) n++;
+        return n;
+    }
+
+    /**
+     * worker 侧检查点 (H3): 被放弃的节点拒绝任何后续落盘 (含"超时后才跑完"的 SUCCESS 回写),
+     * 每次通过检查的跃迁同时刷新本 attempt 的截止期 (心跳) —— 超时按 attempt 计,
+     * 重试不会让第二个 attempt 出生在过期截止期之下.
+     */
+    private void persistGuarded(TaskInstance instance, NodeHandle h) {
+        if (h.abandoned.get()) {
+            throw new NodeAbandonedException(instance.instanceId(), h.nodeId, h.timeoutMillis);
+        }
+        h.touchDeadline();
+        persistCheckpoint(instance);
+    }
+
+    /** per-run 在途节点句柄. 字段全 volatile: 协调线程与 worker 线程各自读写. */
+    private static final class NodeHandle {
+        final String nodeId;
+        final long timeoutMillis;
+        final String causeText;
+        volatile Future<?> future;
+        volatile long deadlineNanos;
+        volatile long interruptedAtNanos = -1L;
+        final AtomicBoolean abandoned = new AtomicBoolean(false);
+        final AtomicBoolean finished = new AtomicBoolean(false);
+
+        NodeHandle(String nodeId, long timeoutMillis, boolean enforcement) {
+            this.nodeId = nodeId;
+            this.timeoutMillis = timeoutMillis;
+            this.causeText = "TimeoutException: node exceeded " + timeoutMillis
+                    + "ms; interrupted and abandoned (side effects may still be running)";
+            this.deadlineNanos = enforcement
+                    ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+                    : Long.MAX_VALUE;
+        }
+
+        void touchDeadline() {
+            if (deadlineNanos != Long.MAX_VALUE) {
+                deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+            }
+        }
+
+        boolean settled() { return finished.get() || abandoned.get(); }
     }
 
     /**
