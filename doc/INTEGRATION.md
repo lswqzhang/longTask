@@ -619,17 +619,17 @@ nodes:
 ```java
 public interface StateStore {
 
-    /** 无条件持久化（保留兼容, 不强制乐观锁） */
+    /** 无条件持久化（upsert 原语：setup/迁移/工具场景；框架不调用本方法, M4 起） */
     void save(TaskInstance instance);
 
-    /** 带版本校验的持久化 —— 集群实现必须覆盖本方法. */
-    default void save(TaskInstance instance, long expectedVersion) {
-        save(instance);
-    }
+    /** 带版本校验的持久化 —— 框架唯一的写路径, 抽象方法（M4）:
+     *  认领、每个检查点、终态收尾全部走这里, 不存在默认转发的静默退化选项. */
+    void save(TaskInstance instance, long expectedVersion);
 
     /** 本 store 的 save(instance, expectedVersion) 是否做**真实**版本校验.
-     *  默认 false: 框架的 owner 认领与终态落盘权防御(DESIGN §4.4)整体失效,
-     *  并打一次性 WARN graph.versionlessStore. 集群实现必须覆盖为 true. */
+     *  默认 false（覆盖了方法但忽略版本参数也必须保持 false）: 框架的 owner 认领与
+     *  终态落盘权防御(DESIGN §4.4)整体失效, 并打一次性 WARN graph.versionlessStore.
+     *  集群实现必须覆盖为 true. */
     default boolean supportsVersionedSave() { return false; }
 
     Optional<TaskInstance> load(String instanceId);
@@ -640,13 +640,13 @@ public interface StateStore {
 
 **集群实现的契约**：
 
-1. 必须覆盖 `save(TaskInstance, long expectedVersion)`，使用 `UPDATE ... WHERE instance_id=? AND version=?` 形式的条件更新；
+1. `save(TaskInstance, long expectedVersion)` 是**抽象方法**（M4 起；只实现无条件 `save(instance)` 的旧式 store 直接编译不过——乐观锁退化从运行期静默发生提前到编译期暴露），实现使用 `UPDATE ... WHERE instance_id=? AND version=?` 形式的条件更新；无条件 `save(TaskInstance)` 保留给 setup/迁移，框架不调用，可复用条件写路径实现；
 2. 当 `WHERE version=?` 影响行数为 0 时，**抛 `OptimisticLockException`**（不要抛 `RuntimeException`，框架会按类型分支处理它）；
 3. `expectedVersion` 是**上次成功落盘（或上次加载）的版本号**，即 `TaskInstance.loadedVersion()`，不是 `instance.version()` —— 后者已经含本次 `mutateAndCheckpoint` 里的 `touch()` 自增。落盘成功后框架自己把 `loadedVersion` 推进到**所写快照的 `version`**（M1 起落盘对象是快照副本，推进不再读活实例）；
 4. 写入成功后落盘的版本号就是入参 `instance.version()`（框架已自增，实现方**不要**再加一）；
 5. 加载时把持久化的 `version` 同时回写到 `TaskInstance.version` 与 `loadedVersion`（反序列化瞬间两者基线一致），用 `ti.setVersion(v); ti.setLoadedVersion(v);`；
 6. 快照里以 `__` 开头的 `nodeErrors` 键是框架保留键（见 §6 开头的表），必须原样存取，不能过滤或改写 —— 剪枝/取消/失败归因都靠它们跨 JVM 生效。
-7. `TaskInstance.ownerToken()`（per-run 认领令牌）必须随快照往返存取，加载时回填（H2 的 takeover 判定靠它）；并在覆盖 `save(instance, v)` 后把 `supportsVersionedSave()` 覆盖为 `true`，否则框架打 `graph.versionlessStore` WARN 且认领防御不生效。注意 `setOwnerToken` 与其他 setter 一样会 `touch()` 自增版本，反序列化时必须排在 `setVersion/setLoadedVersion` **之前**。
+7. `TaskInstance.ownerToken()`（per-run 认领令牌）必须随快照往返存取，加载时回填（H2 的 takeover 判定靠它）；带版本 `save` 已是抽象方法，实现后还必须把 `supportsVersionedSave()` 覆盖为 `true`——只签名对齐、实际忽略 `expectedVersion` 的谎报实现保持 `false`，此时框架打 `graph.versionlessStore` WARN 且认领防御不生效。注意 `setOwnerToken` 与其他 setter 一样会 `touch()` 自增版本，反序列化时必须排在 `setVersion/setLoadedVersion` **之前**。
 8. **入参生命周期（M1）**：检查点路径传给 `save` 的是 `TaskInstance.copy()` 出的不可变快照副本（DESIGN §4.8）——实现方可以安全地在锁外读取它，但**不得持有引用跨调用使用、不得向入参写回**；`claimOwner`/`persistFinal` 仍传运行中的实例对象（在实例 IO 串行锁内），两种形态下字段内容规则一致，按"用完即弃"处理总是正确的。
 
 **JDBC 参考实现骨架**：

@@ -441,13 +441,14 @@ mutateAndCheckpoint(mutation, checkpoint):
 
 | SPI | 方法 | 默认实现 | 替换为 |
 | --- | --- | --- | --- |
-| `StateStore` | `save(instance)` / `save(instance, expectedVersion)`（default 转发到前者）/ `load` / `delete` / `listByStatus` | `JsonFileStateStore`（每实例一文件，已覆盖带版本 save） | 任意 KV / DB 后端（Redis、JDBC…） |
+| `StateStore` | `save(instance, expectedVersion)`（**抽象方法**，框架唯一写路径，M4 起无默认转发）/ `save(instance)`（无条件 upsert 原语，框架不调用）/ `load` / `delete` / `listByStatus` | `JsonFileStateStore`（每实例一文件，条件写 + 真实版本校验） | 任意 KV / DB 后端（Redis、JDBC…） |
 | `NodeRegistry` | `get(type) / contains(type)` | `SpringNodeRegistry`（`getBeansOfType` 建表，bean name 即 `type`，缺失抛 `NodeNotFoundException`） | 测试用纯手工 Map 注册表 |
 | `VersionResolver` | `decide(stored, current) → ACCEPT \| WARN \| REJECT` | `DefaultVersionResolver`（跨 MAJOR 拒绝） | 项目特定的兼容规则 |
 
 集群契约（`StateStore` 的 javadoc 已固化）：一个 `TaskInstance` 在任一时刻由单个 JVM 全权执行，跨 JVM 只通过共享 store 协调。
-要参与集群，实现方必须覆盖 `save(instance, expectedVersion)` 并使用 `UPDATE ... WHERE instance_id = ? AND version = ?` 形式的条件更新，
-影响行数为 0 时抛 `OptimisticLockException`；只实现无版本 `save` 的 store 等同于放弃乐观锁保护，仅适用于单进程。
+`save(instance, expectedVersion)` 是**抽象方法**（M4）：认领、每个检查点、终态收尾全部经它落盘，实现必须使用 `UPDATE ... WHERE instance_id = ? AND version = ?` 形式的条件更新，
+影响行数为 0 时抛 `OptimisticLockException` —— 旧契约里"带版本方法默认转发到无条件写"的静默退化选项已删除，只实现无条件写的 store 在编译期即被拦下（框架未发布，不留兼容）。
+无条件 `save(instance)` 保留为 setup/迁移/工具的 upsert 原语，框架自身零依赖；"覆盖了带版本方法但忽略 `expectedVersion`"的谎报实现必须如实 `supportsVersionedSave()=false`，框架据此打一次性 `graph.versionlessStore` WARN（认领防御在该 store 上不成立）。
 M1 起检查点路径传入的是**不可变快照副本**（`TaskInstance.copy()` 产物，落盘在实例 monitor 外进行，§4.8）：实现不得持有入参引用、不得回调活实例或向入参写回数据；`claimOwner`/`persistFinal` 仍传运行中的实例对象，两种形态的字段内容规则一致。
 
 ---
@@ -620,7 +621,7 @@ resumeInternal(id, rejectFailed=false)   // 复用恢复 + 调度循环，绕过
 | `GraphEdgeConditionTest` | 3 例：`GraphEdge.unsatisfiedReason` 在已激活/无条件时返回 null；键从未写入时报"从未被写入"；值不匹配时带上实际值。 |
 | `PipelineSchedulingTest` | 慢根节点与「快根节点→快下游」并发时，下游必须在慢节点结束**之前**跑完（钉住流水线，防退回波次屏障）。 |
 | `AsyncSubmitIsolationTest` | 池大小 = 并发 `submitAsync` 数时仍能全部在 15s 内完成（钉住 dispatch 池与节点 worker 池分离，防自死锁）。 |
-| `CustomStateStoreTest` | 注入的 `InMemoryStateStore` 被引擎使用（`store.size()==1`）。 |
+| `CustomStateStoreTest` | 3 例：注入的 `InMemoryStateStore` 被引擎使用（`store.size()==1`）；M4 契约 —— 框架全部写路径走带版本 `save`（无条件写计数恒 0）且乐观锁链严丝合缝（首笔 expected=0，其后每笔 expected 恰等上一笔落盘版本、written 严格递增）；谎报型 `supportsVersionedSave()=false` store 上单 JVM 调度照常收敛（退化可见但不破坏单机语义）。 |
 | `LoggingTest` / `BadCaseLogTest` | `node.start / node.success / graph.start / graph.success` 事件；失败路径 `node.failed` + `BAD_CASE` Marker；重试耗尽的 error 文本可见。 |
 | `RuntimeHardeningTest` | 12 例：`retry` 重置目标及传递下游；条件边只激活匹配分支（`pass=SUCCESS`/`fail=SKIPPED`）；并行检查点落盘仍有效且 attempts 可见；同版本但 YAML 变更后 `resume` 被拒；遗留 `RUNNING` 被 `resume` 归一为 PENDING 后续跑（篡改快照后必须 `store.save` 才生效）；取消在节点安全检查点生效（`overall=FAILED`、下游 `SKIPPED`、`__cancel__` 标记）；取消空闲实例后 `CancellationRegistry.isCancelled` 仍为 `false`（静态表不泄漏）；节点抛 `Error` 后该节点 `FAILED` + `nodeErrors` 有文本、下游 `SKIPPED`、整图 `FAILED`；`submit`/`resume` 原样抛 `IncompatibleGraphVersionException`、`IllegalStateException`（不再裹 `RuntimeException`）；无取消标记的乐观锁冲突原样上抛 `OptimisticLockException`；终态检查点重放有 5 次预算（用尽后上抛，不会无限重试）；取消与冲突争抢下终态仍落盘（store 里不留 `RUNNING`、`__cancel__` 可见）。 |
 | `OwnerClaimTest` | 4 例（H2 owner 认领）：认领写撞锁时零节点派发、零快照落盘；运行中被 takeover（外部改写 `ownerToken` 并推进版本）后终态写被放弃（`graph.finalClaimLost`）且 `submit` 上抛 `OptimisticLockException`、磁盘保留接管者状态；遗留死 `ownerToken` 的崩溃快照可被 `resume` 认领接管并换新 token 跑完；串行重复 `submit` 认领不自撞、幂等返回 SUCCESS（每次换新 token、不重跑节点）。 |

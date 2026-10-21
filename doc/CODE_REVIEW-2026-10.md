@@ -9,7 +9,7 @@
 
 框架结构清晰：API 模型（StateGraph/TaskInstance/State）、解析（YamlGraphParser）、调度（DagScheduler+RetryExecutor）、存储 SPI（StateStore + JsonFileStateStore）分层合理，owner-JVM 契约、取消传播、SKIPPED 溯源、乐观锁重试等关键语义都有注释和设计文档（doc/DESIGN.md）背书。近几轮"加固"提交修复了一批真实并发缺陷（终态落盘基线重放、Throwable 兜底、dispatch/worker 池分离防自死锁、sidecar FileLock、safeName 折名碰撞拒绝），测试覆盖了取消冲突、resume、断点续跑、流水线调度等主路径。
 
-剩余风险集中在两类：~~**多入口对"同一实例被并发执行"没有防御**（与集群前提耦合）~~（H2 已修：owner 认领 + 终态落盘权），以及~~**少数"静默失效"路径**~~（H1 resume 语义、H3 超时强制执行、M2 持久化异常吞掉、M3 替代上游误判均已修）；剩下的是 SPI 契约取舍（M4"带版本 save 提为强制项"待决策）与 L 级细节。
+剩余风险~~集中在两类~~已全部收敛：~~**多入口对"同一实例被并发执行"没有防御**（与集群前提耦合）~~（H2 已修：owner 认领 + 终态落盘权），~~**少数"静默失效"路径**~~（H1 resume 语义、H3 超时强制执行、M2 持久化异常吞掉、M3 替代上游误判、M4 乐观锁静默退化均已修）；余下仅 L 级细节清理（L1-L6）。
 
 ## 二、发现清单
 
@@ -53,11 +53,12 @@
 - 建议：把"替代上游"限定为 U 已在某条从 O 出发的活跃路径上（用活跃边做可达性，而非图结构可达）；`isReachable` 预计算传递闭包缓存。增加该场景的最小复现测试。
 - 修复记录（2026-10-21，**未采纳字面建议**——实施前推演发现"活跃边可达"会把启发式当初要救的菱形汇聚改回死锁：PASS 分支下 O 到已剪上游 U 的路径本身不活跃，U 不再被豁免而 U→N 无条件边恒活跃 → N 永久 PENDING。改为整体删除启发式、按"死分支精确传播"重建语义）：① `pushReady` 判据换成事实而非猜测——活跃上游 `SUCCESS` 或"已被条件剪枝的 SKIPPED（无 `__skipped_by_failure__` 标记）"都不再阻塞，且要求至少一个活跃上游 `SUCCESS`（水流到达过，全死分支不空转点火）；② `markInactiveBranches` 增加**级联**：全上游落定、无活跃 SUCCESS、有活跃边来自已剪上游 → 同样置 SKIPPED（无标记），迭代到不动点覆盖多级链，WARN `graph.branchPruned` 带 `upstreamPruned=true`——这同时堵死了"永久 FAILED"的主通道（被剪上游的无条件下游永远 PENDING，旧启发式只救多上游汇聚、单链漏救）；③ `isAlternativeUpstream` 与 `StateGraph.isReachable`（唯一调用方）删除，结构 DFS 消失，误放行（伪替代路径让 N 抢在真依赖 U 前派发、违反拓扑序）随之根治；④ 性能改由 `StateGraph` 惰性**邻接索引**承接：`edge/upstreamOf/downstreamOf` 从 O(E) 全表扫降 O(度数)，调度轮无 DFS。行为收紧口径：菱形汇聚点火从"替代上游 PENDING 即放行"改为"剪枝落定后放行"，更保守。DESIGN §4.3（重写 + 历史注记）/§4.2 伪码/状态表/日志表/测试矩阵、INTEGRATION §3.5/§6.5 表/§11.1 日志表已同步。`AlternativeUpstreamTest` 4 例钉住：菱形汇聚照常 SUCCESS、伪替代路径不再抢跑（下游断言真依赖产物已在 State）、死分支单链级联剪枝收敛 SUCCESS（旧版判 FAILED）、级联结果 resume 保持。
 
-**M4. `StateStore` 无版本 `save(instance)` 兼容路径静默失去乐观锁 —— 部分缓解（2026-10-21，随 H2）**
+**M4. `StateStore` 无版本 `save(instance)` 兼容路径静默失去乐观锁 —— 已修复（2026-10-21）**
 - 位置：`StateStore.java:31, 44-46`（default 版本转发到无条件 save）。
 - 影响：第三方 store 只实现旧签名时，取消/乐观锁整套机制静默退化为 last-writer-wins，编译期与运行期都没有提示。测试用 `InMemoryStateStore` 正是这种实现。
 - 建议：把带版本 save 提为抽象方法（1.x 至少加默认实现抛 `UnsupportedOperationException` 的选项或 WARN 一次）。
-- 进展：随 H2 新增 `StateStore.supportsVersionedSave()`（默认 false），未做真实版本校验的 store 在首次认领时打一次性 `graph.versionlessStore` WARN，"静默退化"至少运行期可见；INTEGRATION §8.1 契约第 7 条已要求集群实现覆盖为 true 并往返 `ownerToken`。"提为抽象方法"的破坏性变更仍未决策。
+- 修复记录（2026-10-21，采纳建议强版"提为抽象方法"；实施前实测：框架自身写路径 6 处调用点 100% 走带版本 save，仓内四个 store 实现均已覆盖——倒转契约编译零波及，破坏面只落在"未覆盖的第三方实现"，正是要拦的对象）：① `save(TaskInstance, long)` 改 **abstract**，默认转发删除——"只实现无条件写"的 store 从运行期静默退化提前到**编译期报错**（框架未发布不留兼容，与 M1 签名口径一致）；② 无条件 `save(TaskInstance)` 保留 abstract，语义改窄为 setup/迁移/工具的 upsert 原语，框架零依赖（JDBC 实现可与条件写共用同一路径）；③ `supportsVersionedSave()` 原样保留——它的敌人是"覆盖了带版本方法但忽略 expectedVersion"的谎报实现，签名强制消灭不了谎报；`graph.versionlessStore` WARN 文案随调为"未做真实版本校验"。DESIGN §5 表+契约段、INTEGRATION §8.1 接口骨架+契约第 1/7 条已同步。固化（`CustomStateStoreTest` +2 例，共 3 例）：框架全部写路径走带版本 save（无条件写计数恒 0）且乐观锁链严丝合缝（首笔 expected=0、其后每笔 expected==上一笔落盘版本、written 严格递增）；谎报型 false store 上单 JVM 调度照常收敛（退化可见、不破坏单机语义）。
+- 进展（历史）：随 H2 曾新增 `supportsVersionedSave()`（默认 false）+一次性 `graph.versionlessStore` WARN 作过渡缓解。
 
 ### 低
 
@@ -83,8 +84,8 @@
 2. ~~同实例并发 submit/resume 的破坏性验证（H2）~~ 已钉（`OwnerClaimTest` 4 例）；
 3. ~~节点挂死下的调度器行为（H3）~~ 已钉（`TimeoutEnforcementTest` 4 例）；
 4. ~~替代上游 + 条件边组合导致整图 FAILED 的最小复现（M3）~~ 已钉（`AlternativeUpstreamTest` 4 例，含误放行复现与菱形汇聚回归保护）；
-5. `save(instance, expectedVersion)` 默认转发导致乐观锁退化（M4，已随 H2 补 `supportsVersionedSave()` WARN，仍缺把带版本 save 提为强制项的决策）。
+5. ~~`save(instance, expectedVersion)` 默认转发导致乐观锁退化（M4）~~ 已修并钉（契约倒转为抽象方法 + `CustomStateStoreTest` 链连续性/谎报对照两例）。
 
 ## 五、建议处理顺序
 
-1. ~~H1~~（已修复）→ 2. ~~H2~~（已修复：owner 认领 + 终态落盘权）→ 3. ~~H3~~（已修复：per-attempt 超时强制，中断→判弃）→ 4. ~~M2~~（已修复：落盘失败可见 + 归因分离 + 协调线程容错）/ M4（可观测性与 SPI 契约，M4 剩"提为强制项"决策）→ 5. ~~M1~~（已修复：三段式临界区 + ioMutex 写串行 + 乱序守卫）/ ~~M3~~（已修复：删启发式、死分支精确传播 + 级联剪枝 + 邻接索引）→ 6. L 级清理（含 M3 排查中新增的 L6）。
+1. ~~H1~~（已修复）→ 2. ~~H2~~（已修复：owner 认领 + 终态落盘权）→ 3. ~~H3~~（已修复：per-attempt 超时强制，中断→判弃）→ 4. ~~M2~~（已修复：落盘失败可见 + 归因分离 + 协调线程容错）/ ~~M4~~（已修复：带版本 save 提为抽象方法，静默退化改编译期暴露）→ 5. ~~M1~~（已修复：三段式临界区 + ioMutex 写串行 + 乱序守卫）/ ~~M3~~（已修复：删启发式、死分支精确传播 + 级联剪枝 + 邻接索引）→ 6. L 级清理（含 M3 排查中新增的 L6，H/M 级全部闭环）。
