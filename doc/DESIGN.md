@@ -168,7 +168,7 @@ flowchart LR
 图 ID：`ppt-to-html`，版本 `1.0.0`。
 
 > 全部边都是无条件边（`isActive` 恒为 true），因此 demo 走的是"上游全 SUCCESS 才就绪"的朴素拓扑路径；
-> 条件路由（`condition: {stateKey, equals}`）与替代上游剪枝在 demo 里未使用，仅由 `RuntimeHardeningTest` 自建小图覆盖。
+> 条件路由（`condition: {stateKey, equals}`）与剪枝（含 M3 级联）在 demo 里未使用，仅由 `RuntimeHardeningTest`、`SkippedProvenanceTest` 与 `AlternativeUpstreamTest` 自建小图覆盖。
 > `delete_image / image_info / insert_image / upload_image / html` 未写 `timeout`，取 `GraphNode` 的缺省 5 min（`LongTaskProperties.defaultTimeout` 当前不参与该缺省）。
 > **`timeout` 自 H3 起强制执行**（见 §4.6）：它仍被解析、校验（正整数毫秒）、放进 `NodeContext`、打进 `node.start` 日志，
 > 但协调线程现在按 attempt 截止期做"先中断、后判弃"两步裁决；`longtask.scheduler.timeout-enforcement=false` 可退回声明性行为。
@@ -204,7 +204,7 @@ stateDiagram-v2
 | `RUNNING` | `SUCCESS` / `FAILED` | `NodeExecutor.execute()` 执行中；每次尝试**开始前**先持久化。 |
 | `SUCCESS` | (终态) | 完成；下游节点因此变成就绪。 |
 | `FAILED` | (终态) | 非 `RetryableException` 或重试耗尽；置 `failed` 标志停止整图，未跑节点置 SKIPPED。取消场景 `resume()` 可清掉。 |
-| `SKIPPED` | `PENDING`（带标记时）/ (终态) | 三种来源：兄弟/上游 FAILED 传染、条件边在当前 `State` 快照下未激活、终态收尾时未触达。前与后写 `__skipped_by_failure__` 标记（`resume` 会重跑），剪枝不写（`resume` 保持）。 |
+| `SKIPPED` | `PENDING`（带标记时）/ (终态) | 三种来源：兄弟/上游 FAILED 传染、条件边在当前 `State` 快照下未激活或其活跃上游全是已剪枝的死分支（M3 级联）、终态收尾时未触达。前与后写 `__skipped_by_failure__` 标记（`resume` 会重跑），剪枝（含级联）不写（`resume` 保持）。 |
 
 > `DagScheduler.allReachedTerminal` 把 `SUCCESS` 与 `SKIPPED` 都算终态 —— 条件路由裁剪掉的分支不会让整图变成 FAILED。
 
@@ -264,7 +264,7 @@ runManaged():
            worker：retryExecutor.runNode(..., checkpoint = (snapshot) -> persistGuarded(handle, snapshot))
              （persistGuarded：已放弃 → 抛 NodeAbandonedException 拒写；否则刷新本 attempt
                截止期(心跳) 再 persistCheckpoint(instance, snapshot) —— 落盘写的是快照副本 (M1, §4.8)）
-             成功 → markInactiveBranches()   // 条件边剪枝
+             成功 → markInactiveBranches()   // 条件边剪枝(含 M3 级联, 迭代到不动点)
                     pushReady()              // 下游入队（failed 或本句柄已放弃则跳过）
              任何 Throwable（含 Error）→ failed.set(true)；ERROR graph.nodeFailure
              finally → handle.finished=true ；workerDone.offer(DONE_SIGNAL)
@@ -285,19 +285,18 @@ worker 捕获的是 `Throwable` 而不是 `Exception`：节点抛 `Error`（`NoC
 
 ### 4.3 条件路由（`GraphEdge.isActive`）
 
-`GraphEdge` 携带可选条件 `(whenStateKey, whenStateEquals)`，YAML 里两种写法等价：
-`{ from, to, when: key, ... }` 的 `when` + 顶层字段，或 `condition: { stateKey, equals }`。
+`GraphEdge` 携带可选条件 `(whenStateKey, whenStateEquals)`。**解析器当前只支持 `condition: { stateKey, equals }` 对象形式**；`when: <key>` 简写虽在文档口径里，但解析器不读顶层 `equals`，写了必然抛 `edge.when requires equals`（登记为 L6 待办）。
 `isActive(snapshot)` 在无条件时恒为 true，有条件时要求 `String.valueOf(state.get(key))` 等于 `whenStateEquals`。
 
-调度器两处在用：
+调度器两处在用（M3 起为"死分支精确传播"，不再有"替代上游"结构可达启发式）：
 
-- `pushReady`：只统计**活跃**上游边；无活跃上游且该节点确有入边时不会入队（等上游落定后由 `markInactiveBranches` 处理）。
-- `markInactiveBranches`：每个节点执行完调用。仅当某 PENDING 节点的**所有上游均已终态**且**至少一条边未激活**时，才置 SKIPPED + persist —— 刻意保守，避免在分流节点的业务状态键还没写入时过早剪枝。剪枝时输出 `graph.branchPruned` WARN，逐条列出未激活边的 `GraphEdge.unsatisfiedReason`。
+- `pushReady`：只看**活跃**上游边。每条活跃边的上游必须"落定且不欠执行"——`SUCCESS`，或已被剪枝的 `SKIPPED`（无 `__skipped_by_failure__` 标记，语义是"该分支无人再走"）；带标记的 SKIPPED 与 PENDING/RUNNING/FAILED 一样阻塞。此外必须**至少一个活跃上游已 SUCCESS**（水流到达过）才点火：活跃边全是被剪上游的节点不空转，交给剪枝。有入边但无活跃边的节点不入队，等上游落定后由 `markInactiveBranches` 处理。
+- `markInactiveBranches`：每个节点执行完调用，迭代到不动点。两类判据（均要求全部上游已落定且无活跃 SUCCESS 上游）：① **至少一条边未激活**（既有语义）——分支未被选中，WARN `graph.branchPruned` 逐条列出 `GraphEdge.unsatisfiedReason`；② **级联（M3）**——至少一条活跃边来自已剪枝上游：死分支的纯下游同样置 SKIPPED（无标记），WARN 带 `upstreamPruned=true`。缺了 ②，被剪上游的无条件下游会永远 PENDING，`allReachedTerminal=false` 让零节点 FAILED 的整图被判 FAILED。剪枝刻意保守（等全部上游落定），避免分流节点还没把决策键写进 State 时过早剪枝。
+
+历史注记（M3）：旧版用 `isAlternativeUpstream`+`StateGraph.isReachable`（全图结构 DFS、无视条件边）猜测"替代路径"——把"存在另一活跃上游 V 且 V 结构可达 U"的 U 直接豁免。两个方向都出错：条件不成立的伪替代路径会**误放行**（N 抢在真依赖 U 之前派发，违反拓扑序）；判定不成立的死分支单链则**漏救**（永久 PENDING → 整图误判 FAILED）。菱形汇聚的正常形态改由"已剪枝上游不阻塞 + 级联剪枝"精确覆盖，时序从"替代上游还是 PENDING 即放行"收紧为"剪枝落定后放行"。两方法已删除；行为由 `AlternativeUpstreamTest` 四例钉住。
 
 `GraphEdge.unsatisfiedReason(snapshot)` 是 `isActive` 的诊断版：条件已满足返回 null，否则返回人类可读原因，并区分两种情况 ——
 `state[key]` **键从未被写入**（上游节点漏产出决策键，最容易整支分支静默全灭）与**值不匹配**（附上实际值）。`GraphEdgeConditionTest` 覆盖三分支。
-
-`isAlternativeUpstream`（配合 `StateGraph.isReachable`）处理汇聚点场景：若节点 N 同时被 `U -> N`（条件边）与 `V -> N`（无条件边）指向，且图中 `V` 可达 `U`，则 `U` 不阻塞 N —— 否则 `V -> U -> N` 与 `V -> N` 并存时 N 会永远等待那条未激活的分支。
 
 ### 4.4 检查点、乐观锁与取消
 
@@ -627,6 +626,7 @@ resumeInternal(id, rejectFailed=false)   // 复用恢复 + 调度循环，绕过
 | `OwnerClaimTest` | 4 例（H2 owner 认领）：认领写撞锁时零节点派发、零快照落盘；运行中被 takeover（外部改写 `ownerToken` 并推进版本）后终态写被放弃（`graph.finalClaimLost`）且 `submit` 上抛 `OptimisticLockException`、磁盘保留接管者状态；遗留死 `ownerToken` 的崩溃快照可被 `resume` 认领接管并换新 token 跑完；串行重复 `submit` 认领不自撞、幂等返回 SUCCESS（每次换新 token、不重跑节点）。 |
 | `CheckpointFailureTest` | 4 例（M2 检查点落盘失败）：用谓词化 FlakyStore（命中快照形态时模拟 IO 抛错）钉住——业务 FAILED 检查点写不进时 persistFinal 兜底落全终态与 error；成功路径检查点写不进时判 FAILED 且文案带 `CheckpointPersistException` 归因、`stateUpdates` 已随终态落盘（幂等硬依据）；协调线程判弃落盘失败只降级不卡死、整图照常收敛；persistFinal 也失败时磁盘滞留 RUNNING 且异常原样上抛。 |
 | `M1IoDecouplingTest` | 3 例（M1 临界区与写序）：检查点卡在 IO 期间另一线程的状态跃迁毫秒级返回（monitor 已释放的直接证据）且回调收到隔离的快照副本；版本 ≤ 已落基线的过期快照被跳过、不落盘但 mutation 照常生效；双根并发图在随机抖动 store 下，落盘版本序列严格递增、终态正确。 |
+| `AlternativeUpstreamTest` | 4 例（M3 死分支精确传播）：菱形汇聚（条件 PASS 边 + 无条件兜底边）在兄弟分支被剪后照常点火、整图 SUCCESS；结构可达但条件不成立的伪替代路径不再误放行——下游严格等真依赖（节点内断言依赖产物已写入 State）；死分支单链级联剪枝（旧版零节点 FAILED 却整图判 FAILED），多级链一次收敛且不留失败标记；级联剪枝的 SKIPPED 无标记，`resume` 保持原样不复活。 |
 | `TimeoutEnforcementTest` | 4 例（H3 超时强制）：可中断节点在 `timeout+grace` 内经 interrupt 走常规 FAILED（error 为 `InterruptedException` 文本）；吞中断僵尸节点在 `500ms+2s` 窗口内判弃、`submit` 收敛 FAILED（磁盘 error 含 `TimeoutException/abandoned`），僵尸放行后迟到 SUCCESS 被拒——store 版本与终态纹丝不动；心跳按 attempt 刷新使 3×400ms 重试在 `timeout: 700` 下正常跑满 3 次并 SUCCESS；`timeout-enforcement=false` 时 1.3s 慢节点（声明 500ms）不受任何裁决照常 SUCCESS。 |
 | `SkippedProvenanceTest` | 4 例：兄弟分支因上游失败被标 `__skipped_by_failure__` 后，`retry(失败节点)` 能把它救回并跑到 SUCCESS（标记随快照落盘，换 JVM 同样可辨）；条件边剪枝产生的 SKIPPED **不**被 `resume` 复活；取消后 `resume` 重跑从未执行的节点；只重试下游且上游仍 FAILED 时实例停在 PENDING、不留过期的跳过声明。 |
 | `JsonFileStoreEngineTest` | 2 例：把引擎接到生产 `JsonFileStateStore` 上跑（此前引擎级零覆盖）—— 软取消返回 `FAILED` 实例且磁盘上不留 `RUNNING`；崩溃态（节点停在 `RUNNING`）从文件快照 `resume` 后跑完且不留 `RUNNING`。 |
@@ -672,7 +672,7 @@ Demo 节点用 Log4j2 `BAD_CASE` Marker 标记关键错误路径，可由 `Loggi
 | --- | --- | --- |
 | `graph.start` | `DagScheduler.runManaged` 入口 | `instanceId, graphId, graphVersion, nodes, parallelism` |
 | `graph.nodeFailure` | worker 内 `runNode` 抛任何 `Throwable`（业务异常、取消、`Error`）| `nodeId, cause`（`Throwable#toString()`，含异常类名） |
-| `graph.branchPruned` | 条件边剪枝把 PENDING 节点置 SKIPPED | `instanceId, nodeId, unsatisfiedEdges`（逐条含期望值/实际值，键缺失会显式标注） |
+| `graph.branchPruned` | 条件边剪枝把 PENDING 节点置 SKIPPED；M3 级联：死分支的纯下游同样被剪 | `instanceId, nodeId, unsatisfiedEdges`（逐条含期望值/实际值，键缺失会显式标注）或 `upstreamPruned=true`（级联剪枝，活跃上游全为已剪枝死分支） |
 | `graph.finalCheckpointConflict` | 终态检查点被并发写抢占，重放基线后再试 | `instanceId, attempt, expectedVersion, actualVersion`（5 次用尽则整图以 `OptimisticLockException` 收尾；holder 是他人 token 时不走这条，见 `graph.finalClaimLost`） |
 | `graph.claimConflict` | owner 认领写撞锁（另一调度器持有该实例），拒绝派发任何节点 | `instanceId, expectedVersion, actualVersion`（随后原样上抛 `OptimisticLockException`；最新快照带 `__cancel__` 时不经过这条，直接转 `TaskCancelledException`） |
 | `graph.finalClaimLost` | 终态落盘撞锁且最新快照 holder 是他人 token（已被 takeover），放弃终态写 | `instanceId, expectedVersion, actualVersion`（上抛 `OptimisticLockException`，不覆盖接管者进度） |

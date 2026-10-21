@@ -9,7 +9,7 @@
 
 框架结构清晰：API 模型（StateGraph/TaskInstance/State）、解析（YamlGraphParser）、调度（DagScheduler+RetryExecutor）、存储 SPI（StateStore + JsonFileStateStore）分层合理，owner-JVM 契约、取消传播、SKIPPED 溯源、乐观锁重试等关键语义都有注释和设计文档（doc/DESIGN.md）背书。近几轮"加固"提交修复了一批真实并发缺陷（终态落盘基线重放、Throwable 兜底、dispatch/worker 池分离防自死锁、sidecar FileLock、safeName 折名碰撞拒绝），测试覆盖了取消冲突、resume、断点续跑、流水线调度等主路径。
 
-剩余风险集中在两类：~~**多入口对"同一实例被并发执行"没有防御**（与集群前提耦合）~~（H2 已修：owner 认领 + 终态落盘权），以及~~**少数"静默失效"路径**~~（H1 resume 语义、H3 超时强制执行、~~M2 持久化异常吞掉~~均已修）。
+剩余风险集中在两类：~~**多入口对"同一实例被并发执行"没有防御**（与集群前提耦合）~~（H2 已修：owner 认领 + 终态落盘权），以及~~**少数"静默失效"路径**~~（H1 resume 语义、H3 超时强制执行、M2 持久化异常吞掉、M3 替代上游误判均已修）；剩下的是 SPI 契约取舍（M4"带版本 save 提为强制项"待决策）与 L 级细节。
 
 ## 二、发现清单
 
@@ -47,10 +47,11 @@
 - 建议：`markFailed` 对 persistError 至少升级为 ERROR 级并带节点上下文；DESIGN.md 补一节"checkpoint 失败后 State 与节点状态可能不一致，节点必须幂等"。
 - 修复记录（2026-10-21，三个决策点均按推荐：判 FAILED / 不加重试落盘 / 协调线程容错）：① `markFailed` 的 persistError 由 WARN 升 **ERROR**（`node.failed.persist_error` 带 `instanceId/nodeId/attempt/cause`），注释修正为"mutation 先于 checkpoint 执行、内存已 FAILED"；② 成功路径检查点单独归因——写不进即 ERROR `node.success.persist_error` + 判 FAILED，error 文案 `CheckpointPersistException: node succeeded but checkpoint persist failed: <cause>`，与业务失败在数据上可区分（包内私有 `CheckpointPersistFailure` 包装保证不再进业务失败分支；取消照旧转 `TaskCancelledException`）；③ 补上 H3 引入的两处协调线程裸落盘——判弃终态与剪枝 SKIPPED 写不进只 ERROR `scheduler.persistDegraded` 降级继续，协调线程（全图唯一收敛路径）不再被单次落盘失败击穿；④ DESIGN 新增 §4.7「检查点失败语义」、INTEGRATION 新增 §6.7（**节点必须幂等**升格为硬要求，含 stateUpdates 重放依据），日志表两处同步。残留（如实记录，非缺陷）：`persistFinal` 也失败时磁盘滞留 RUNNING、异常上抛——窗口内进程崩溃按 RUNNING 复位重跑。`CheckpointFailureTest` 4 例用谓词化 FlakyStore 钉住四条路径。
 
-**M3. `isAlternativeUpstream` 启发式可让整图永久 FAILED**
+**M3. `isAlternativeUpstream` 启发式可让整图永久 FAILED —— 已修复（2026-10-21）**
 - 位置：`DagScheduler.java:253, 271-283`；配合 `allReachedTerminal:315-321`。
 - 影响：当 U→N、O→N 两条活跃边且 O 可达 U 时，N 不等 U。若 U 自身因条件边永远不会被 `markInactiveBranches` 置终态（其上游迟迟不落定，或 U 的另一条入边条件不满足但 U 一直 PENDING），U 既不跑也不剪 → `allReachedTerminal=false` → 整图判 FAILED，且归因不直观。另外该判定对每个待调度节点的每条上游边各跑一次 DFS（`isReachable:98-112` 为 O(V·E) 每次），大图调度是 O(V²·E) 量级。
 - 建议：把"替代上游"限定为 U 已在某条从 O 出发的活跃路径上（用活跃边做可达性，而非图结构可达）；`isReachable` 预计算传递闭包缓存。增加该场景的最小复现测试。
+- 修复记录（2026-10-21，**未采纳字面建议**——实施前推演发现"活跃边可达"会把启发式当初要救的菱形汇聚改回死锁：PASS 分支下 O 到已剪上游 U 的路径本身不活跃，U 不再被豁免而 U→N 无条件边恒活跃 → N 永久 PENDING。改为整体删除启发式、按"死分支精确传播"重建语义）：① `pushReady` 判据换成事实而非猜测——活跃上游 `SUCCESS` 或"已被条件剪枝的 SKIPPED（无 `__skipped_by_failure__` 标记）"都不再阻塞，且要求至少一个活跃上游 `SUCCESS`（水流到达过，全死分支不空转点火）；② `markInactiveBranches` 增加**级联**：全上游落定、无活跃 SUCCESS、有活跃边来自已剪上游 → 同样置 SKIPPED（无标记），迭代到不动点覆盖多级链，WARN `graph.branchPruned` 带 `upstreamPruned=true`——这同时堵死了"永久 FAILED"的主通道（被剪上游的无条件下游永远 PENDING，旧启发式只救多上游汇聚、单链漏救）；③ `isAlternativeUpstream` 与 `StateGraph.isReachable`（唯一调用方）删除，结构 DFS 消失，误放行（伪替代路径让 N 抢在真依赖 U 前派发、违反拓扑序）随之根治；④ 性能改由 `StateGraph` 惰性**邻接索引**承接：`edge/upstreamOf/downstreamOf` 从 O(E) 全表扫降 O(度数)，调度轮无 DFS。行为收紧口径：菱形汇聚点火从"替代上游 PENDING 即放行"改为"剪枝落定后放行"，更保守。DESIGN §4.3（重写 + 历史注记）/§4.2 伪码/状态表/日志表/测试矩阵、INTEGRATION §3.5/§6.5 表/§11.1 日志表已同步。`AlternativeUpstreamTest` 4 例钉住：菱形汇聚照常 SUCCESS、伪替代路径不再抢跑（下游断言真依赖产物已在 State）、死分支单链级联剪枝收敛 SUCCESS（旧版判 FAILED）、级联结果 resume 保持。
 
 **M4. `StateStore` 无版本 `save(instance)` 兼容路径静默失去乐观锁 —— 部分缓解（2026-10-21，随 H2）**
 - 位置：`StateStore.java:31, 44-46`（default 版本转发到无条件 save）。
@@ -65,6 +66,7 @@
 - **L3. starter 细节**：`SpringNodeRegistry` 用 **bean name 当节点 type**（约定未写在 INTEGRATION.md 显眼处），构造参数 `ObjectProvider<NodeExecutor[]>` 完全未使用；`longTaskExecutor` 用 fixed pool 却命名 maxPoolSize（无扩缩语义）；`DefaultLongTaskEngine.dispatchExecutor`（cached, daemon）无 shutdown 出口。
 - **L4. `listByStatus` 排序 NPE**：`JsonFileStateStore:271` 按 `updatedAt` 排序，手工构造/历史缺字段的快照 `updatedAt=null` 会抛 NPE 逃逸出坏文件容错循环。
 - **L5. `shortHash` 名不副实**：`RetryExecutor:138-141` 只哈希 class+message，不含栈帧，`stackHash` 字段易误导排障。
+- **L6. `when:` 简写只在文档、不在解析器**（M3 排查时顺带发现）：`YamlGraphParser:117-129` 读取顶层 `when` 但从不消费顶层 `equals`，凡写 `{ when: key, equals: V }` 必抛 `edge.when requires equals`；DESIGN §4.3 与 INTEGRATION §3.5 已改为"仅 `condition:` 对象形式可用"并挂本待办。建议解析器补读 `equals`（或两处文档彻底删除简写口径）。
 
 ## 三、做得好的点（抽查确认）
 
@@ -80,9 +82,9 @@
 1. ~~resume-on-FAILED 语义固化（H1）~~ 已钉（`ResumeTest`）；
 2. ~~同实例并发 submit/resume 的破坏性验证（H2）~~ 已钉（`OwnerClaimTest` 4 例）；
 3. ~~节点挂死下的调度器行为（H3）~~ 已钉（`TimeoutEnforcementTest` 4 例）；
-4. 替代上游 + 条件边组合导致整图 FAILED 的最小复现（M3）；
+4. ~~替代上游 + 条件边组合导致整图 FAILED 的最小复现（M3）~~ 已钉（`AlternativeUpstreamTest` 4 例，含误放行复现与菱形汇聚回归保护）；
 5. `save(instance, expectedVersion)` 默认转发导致乐观锁退化（M4，已随 H2 补 `supportsVersionedSave()` WARN，仍缺把带版本 save 提为强制项的决策）。
 
 ## 五、建议处理顺序
 
-1. ~~H1~~（已修复）→ 2. ~~H2~~（已修复：owner 认领 + 终态落盘权）→ 3. ~~H3~~（已修复：per-attempt 超时强制，中断→判弃）→ 4. ~~M2~~（已修复：落盘失败可见 + 归因分离 + 协调线程容错）/ M4（可观测性与 SPI 契约，M4 剩"提为强制项"决策）→ 5. ~~M1~~（已修复：三段式临界区 + ioMutex 写串行 + 乱序守卫）/ M3（图语义正确性）→ 6. L 级清理。
+1. ~~H1~~（已修复）→ 2. ~~H2~~（已修复：owner 认领 + 终态落盘权）→ 3. ~~H3~~（已修复：per-attempt 超时强制，中断→判弃）→ 4. ~~M2~~（已修复：落盘失败可见 + 归因分离 + 协调线程容错）/ M4（可观测性与 SPI 契约，M4 剩"提为强制项"决策）→ 5. ~~M1~~（已修复：三段式临界区 + ioMutex 写串行 + 乱序守卫）/ ~~M3~~（已修复：删启发式、死分支精确传播 + 级联剪枝 + 邻接索引）→ 6. L 级清理（含 M3 排查中新增的 L6）。

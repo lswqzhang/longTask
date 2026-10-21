@@ -266,10 +266,10 @@ edges:
 ```
 
 - 判定规则：`String.valueOf(state.get(stateKey)).equals(equals)` —— 注意是**字符串比较**，`true` / `TRUE` / 数字都按 `String.valueOf` 后的文本比对。
-- 也支持简写 `when: <stateKey>` 配合同边的 `equals`；`condition:` 对象形式要求 `stateKey` 与 `equals` 都给出。
+- 也支持简写 `when: <stateKey>` 配合同边的 `equals`；`condition:` 对象形式要求 `stateKey` 与 `equals` 都给出。**当前解析器只实装了 `condition:` 对象形式**：顶层 `when` 会被读取但顶层 `equals` 无人消费，简写写法必然抛 `edge.when requires equals`（已登记待办 L6，在那之前请勿依赖简写）。
 - 上游节点必须**先把决策键写进 State**（用 `NodeResult.of(Map)` 或直接 `state.put`），否则边判定时该键为 `null`，所有条件边都不激活，节点会被整体剪枝 —— 此时整图仍可能是 `SUCCESS`（`SKIPPED` 算终态），所以框架在剪枝点打 `graph.branchPruned` WARN，逐条写明「要求 `state[k]='PASS'`，但该键从未被写入」。**上线前务必给这条 WARN 配告警。**
-- 汇聚点注意：若某节点同时被"条件边"和"无条件边"指向，且无条件边的起点在图中**可达**条件边的起点，则条件边不会阻塞它（框架的"替代上游"规则）。反过来，如果两条边互不可达，汇聚节点会等到所有上游落终态且至少一条边激活才执行，否则被 `SKIPPED`。
-- demo 的 `flow.yaml` 全是无条件边，因此这条路径只由 `RuntimeHardeningTest` 覆盖。
+- 汇聚点语义（M3 起为"死分支精确传播"，旧"替代上游结构可达"规则已删除）：节点的每条**活跃**上游边要么已 `SUCCESS`、要么是被剪枝的 `SKIPPED`（无失败标记，"该分支无人再走"），且至少一条活跃上游 `SUCCESS`（水流到达过），节点才点火。死分支的纯下游（如无条件边的源头被剪）由 `markInactiveBranches` **级联剪枝**（WARN 带 `upstreamPruned=true`），不会留下永远 PENDING 的节点把零 FAILED 的整图判成 FAILED。注意菱形汇聚的点火时机：兄弟分支**剪枝落定后**下游才放行，不再在它还是 PENDING 时抢跑。
+- demo 的 `flow.yaml` 全是无条件边，因此这条路径由 `RuntimeHardeningTest`、`SkippedProvenanceTest` 与 `AlternativeUpstreamTest` 的小图覆盖。
 
 ---
 
@@ -511,7 +511,7 @@ TaskInstance ti = engine.resume("order-2025-001");
 | `RUNNING` | → `PENDING` 重跑 | 上次进程崩溃/被杀时正在执行的节点 |
 | `FAILED` | **入口硬拒绝** | 残余 FAILED 节点时 `resume` 抛 `IllegalStateException`（零副作用：不改 store、不清 error），拒绝"空转一圈原样 FAILED"的假续跑。重跑失败节点用 `retry`；先 `cancel` 再 `resume` 也可——取消清理会把 RUNNING/FAILED 一起复位为 PENDING |
 | `SKIPPED` 且 `nodeErrors` 带 `__skipped_by_failure__` | → `PENDING`、清 error、`attempts=0` 重跑 | 上次只是"没轮到"，这次上游已修好 |
-| `SKIPPED` 且无标记 | 保持 | 条件边剪枝的结果，本来就不该跑；resume 不会把它重新拉起 |
+| `SKIPPED` 且无标记 | 保持 | 剪枝的结果（条件边未激活，或 M3 级联：活跃上游全是已剪死的分支），本来就不该跑；resume 不会把它重新拉起 |
 
 最后一行是 resume 不破坏条件路由的关键：剪枝型 SKIPPED 不带标记，因此反复 resume 也不会让被裁剪的分支复活（`SkippedProvenanceTest.resume_keeps_condition_pruned_node_skipped` 钉住这条）。
 
@@ -858,7 +858,7 @@ logback / log4j2 配 `%X{instanceId}` / `%X{nodeId}` 即可在日志中自动带
 | `graph.version_drift` | 同 MAJOR 但 MINOR/PATCH 不同 | instanceId, stored, current |
 | `graph.nodeFailure` | worker 内节点抛任何 `Throwable`（业务异常 / 取消 / `Error`） | nodeId, cause |
 | `graph.runComplete` | 主循环退出 | instanceId, statuses（全节点状态摘要） |
-| `graph.branchPruned` | 条件边未激活导致节点被剪成 SKIPPED | instanceId, nodeId, unsatisfiedEdges（含期望值/实际值或"从未被写入"） |
+| `graph.branchPruned` | 条件边未激活导致节点被剪成 SKIPPED；M3 级联：死分支的纯下游同样被剪 | instanceId, nodeId, unsatisfiedEdges（含期望值/实际值或"从未被写入"）或 upstreamPruned=true（级联剪枝） |
 | `graph.submitRejected` | 节点线程池已关闭，无法派发 | instanceId, nodeId, cause |
 | `node.start` | RetryExecutor 每次尝试前 | nodeId, attempt, timeoutMs, maxAttempts |
 | `node.success` | 节点 SUCCESS | nodeId, attempt, durationMs |
