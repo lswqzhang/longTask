@@ -392,7 +392,8 @@ public final class DagScheduler {
             }
         });
         if (!store.supportsVersionedSave() && VERSIONLESS_WARNED.compareAndSet(false, true)) {
-            log.warn("graph.versionlessStore -- StateStore 未实现带版本写 (save(instance, v) 走默认转发): "
+            log.warn("graph.versionlessStore -- StateStore 的 save(instance, v) 未做真实版本校验 "
+                    + "(supportsVersionedSave()=false): "
                     + "owner 认领与取消传播的乐观锁防御全部失效, 集群/多 engine 场景必须由业务侧保证单 JVM 拥有");
         }
     }
