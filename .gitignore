@@ -18,5 +18,11 @@ logs
 ### VS Code ###
 .vscode/
 
+### Eclipse ###
+.project
+.classpath
+.settings/
+.factorypath
+
 ### Mac OS ###
 .DS_Store

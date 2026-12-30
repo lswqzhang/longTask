@@ -18,6 +18,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class JsonFileStateStoreTest {
 
+    /** 新目录化布局: temp/runs/<主runId>/<instanceId>.json */
+    private static Path runDir(Path temp, String instanceId) {
+        String parent = instanceId.lastIndexOf('.') <= 0
+                ? instanceId : instanceId.substring(0, instanceId.lastIndexOf('.'));
+        return temp.resolve("runs").resolve(parent);
+    }
+
     @Test
     void savesAtomicallyAndReloadsVersionedCheckpoint(@TempDir Path temp) throws Exception {
         JsonFileStateStore store = new JsonFileStateStore(temp);
@@ -32,8 +39,10 @@ class JsonFileStateStoreTest {
         assertThat(loaded.statusOf("a")).isEqualTo(NodeStatus.SUCCESS);
         Object runId = loaded.state().get("runId");
         assertThat(runId).isEqualTo("run-1");
-        // 带版本写会留下 sidecar 锁文件, 但不得留下 .tmp 半写产物.
+        // 带版本写会留下 sidecar 锁文件, 但不得留下 .tmp 半写产物; 布局为目录化 runs/<run>/.
         assertThat(Files.list(temp).map(path -> path.getFileName().toString()).toList())
+                .containsExactly("runs");
+        assertThat(Files.list(runDir(temp, "run-1")).map(path -> path.getFileName().toString()).toList())
                 .containsExactlyInAnyOrder("run-1.json", "run-1.lock");
     }
 
@@ -69,15 +78,15 @@ class JsonFileStateStoreTest {
         store.save(instance);
 
         // 新字段必须被忽略: 升级后的写方不能让老读方的 store 直接崩掉.
-        String withExtra = Files.readString(temp.resolve("future-1.json"))
+        String withExtra = Files.readString(runDir(temp, "future-1").resolve("future-1.json"))
                 .replace("\"instanceId\"", "\"someFutureField\": 7, \"instanceId\"");
-        Files.writeString(temp.resolve("future-1.json"), withExtra);
+        Files.writeString(runDir(temp, "future-1").resolve("future-1.json"), withExtra);
         assertThat(store.load("future-1").orElseThrow().statusOf("a")).isEqualTo(NodeStatus.SUCCESS);
 
         // 但取值本身坏掉(未知状态枚举名)属于快照损坏, 要抛类型化异常而不是裸 IAE.
         String badEnum = withExtra.replace("\"overall\":\"SUCCESS\"", "\"overall\":\"TEAPOT\"");
         assertThat(badEnum).isNotEqualTo(withExtra);
-        Files.writeString(temp.resolve("future-1.json"), badEnum);
+        Files.writeString(runDir(temp, "future-1").resolve("future-1.json"), badEnum);
         assertThatThrownBy(() -> store.load("future-1"))
                 .isInstanceOf(CorruptedStateStoreException.class)
                 .hasMessageContaining("Invalid checkpoint snapshot");
@@ -107,12 +116,12 @@ class JsonFileStateStoreTest {
         JsonFileStateStore store = new JsonFileStateStore(temp);
         TaskInstance instance = new TaskInstance("gone-1", "flow", SemVer.parse("1.0.0"), "hash");
         store.save(instance, 0L);
-        assertThat(Files.exists(temp.resolve("gone-1.lock"))).isTrue();
+        assertThat(Files.exists(runDir(temp, "gone-1").resolve("gone-1.lock"))).isTrue();
 
         store.delete("gone-1");
 
-        assertThat(Files.exists(temp.resolve("gone-1.json"))).isFalse();
-        assertThat(Files.exists(temp.resolve("gone-1.lock"))).isFalse();
+        assertThat(Files.exists(runDir(temp, "gone-1").resolve("gone-1.json"))).isFalse();
+        assertThat(Files.exists(runDir(temp, "gone-1").resolve("gone-1.lock"))).isFalse();
     }
 
     @Test
@@ -135,7 +144,7 @@ class JsonFileStateStoreTest {
         store.save(instance, 0L);
         instance.setLoadedVersion(instance.version());
 
-        Path lockFile = temp.resolve("locked-1.lock");
+        Path lockFile = runDir(temp, "locked-1").resolve("locked-1.lock");
         try (java.nio.channels.FileChannel held = java.nio.channels.FileChannel.open(lockFile,
                 java.nio.file.StandardOpenOption.WRITE);
              java.nio.channels.FileLock ignored = held.tryLock()) {
@@ -156,7 +165,8 @@ class JsonFileStateStoreTest {
         JsonFileStateStore store = new JsonFileStateStore(temp);
         TaskInstance instance = new TaskInstance("degrade-1", "flow", SemVer.parse("1.0.0"), "hash");
         // 把 sidecar 变成目录: FileChannel.open 直接 IOException, 等价于文件系统不支持咨询锁.
-        Files.createDirectory(temp.resolve("degrade-1.lock"));
+        Files.createDirectories(runDir(temp, "degrade-1"));
+        Files.createDirectory(runDir(temp, "degrade-1").resolve("degrade-1.lock"));
 
         store.save(instance, 0L);
 
@@ -166,5 +176,40 @@ class JsonFileStateStoreTest {
         instance.setNodeStatus("a", NodeStatus.SUCCESS);
         store.save(instance, instance.loadedVersion());
         assertThat(store.load("degrade-1").orElseThrow().statusOf("a")).isEqualTo(NodeStatus.SUCCESS);
+    }
+    @Test
+    void slideChildTaskCheckpointsShareTheParentRunDirectory(@TempDir Path temp) {
+        JsonFileStateStore store = new JsonFileStateStore(temp);
+        TaskInstance parent = new TaskInstance("api-x", "flow", SemVer.parse("1.0.0"), "hash");
+        TaskInstance child = new TaskInstance("api-x.slide-001", "flow", SemVer.parse("1.0.0"), "hash");
+        store.save(parent);
+        store.save(child);
+
+        // 主 run 与 slide 子任务落在同一 run 目录 (一 ppt 一级文件夹).
+        assertThat(runDir(temp, "api-x").resolve("api-x.json")).exists();
+        assertThat(runDir(temp, "api-x").resolve("api-x.slide-001.json")).exists();
+        assertThat(store.load("api-x.slide-001")).isPresent();
+        // 其它 run 不受影响.
+        TaskInstance other = new TaskInstance("api-y", "flow", SemVer.parse("1.0.0"), "hash");
+        store.save(other);
+        assertThat(runDir(temp, "api-y").resolve("api-y.json")).exists();
+    }
+
+    @Test
+    void legacyFlatLayoutRemainsLoadableAndWritable(@TempDir Path temp) throws Exception {
+        JsonFileStateStore store = new JsonFileStateStore(temp);
+        TaskInstance instance = new TaskInstance("old-run", "flow", SemVer.parse("1.0.0"), "hash");
+        instance.setNodeStatus("a", NodeStatus.SUCCESS);
+        store.save(instance, 0L);
+
+        // 模拟历史平铺数据: 把新布局文件移回 root 根.
+        Files.move(runDir(temp, "old-run").resolve("old-run.json"), temp.resolve("old-run.json"));
+
+        assertThat(store.load("old-run")).isPresent();
+        // 带版本写也走回退校验, 落盘到新布局 (迁移式收敛).
+        instance.setLoadedVersion(instance.version());
+        store.save(instance, instance.loadedVersion());
+        assertThat(runDir(temp, "old-run").resolve("old-run.json")).exists();
+        assertThat(temp.resolve("old-run.json")).doesNotExist();
     }
 }

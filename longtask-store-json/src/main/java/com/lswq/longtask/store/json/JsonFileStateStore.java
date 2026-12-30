@@ -134,8 +134,8 @@ public class JsonFileStateStore implements StateStore {
 
     /** 带版本写的临界区: 先做归属与版本校验, 再落盘. */
     private void saveChecked(TaskInstance instance, long expectedVersion) {
-        Path target = rootDir.resolve(safeName(instance.instanceId()) + ".json");
-        if (Files.exists(target)) {
+        Path target = existingFile(instance.instanceId());
+        if (target != null) {
             Snapshot existing = readSnapshot(target);
             requireOwner(existing, instance.instanceId(), target);
             if (existing.version != expectedVersion) {
@@ -150,8 +150,35 @@ public class JsonFileStateStore implements StateStore {
         saveInternal(instance);
     }
 
+    /** 现存检查点文件: 新目录化布局优先, 兼容回退旧平铺布局; 都不存在返回 null. */
+    private Path existingFile(String instanceId) {
+        Path target = fileFor(instanceId);
+        if (Files.exists(target)) return target;
+        Path legacy = rootDir.resolve(safeName(instanceId) + ".json");
+        return Files.exists(legacy) ? legacy : null;
+    }
+
+    /** 目录化布局: rootDir/runs/<主runId>/<instanceId>.json (slide 子任务与其主 run 同目录). */
+    private Path fileFor(String instanceId) {
+        return rootDir.resolve("runs").resolve(safeName(parentRunId(instanceId)))
+                .resolve(safeName(instanceId) + ".json");
+    }
+
+    private Path lockFor(String instanceId) {
+        return rootDir.resolve("runs").resolve(safeName(parentRunId(instanceId)))
+                .resolve(safeName(instanceId) + ".lock");
+    }
+
+    /** 主 runId: 子任务 instanceId 形如 "<主runId>.slide-001", 按最后一个 '.' 截断; 无 '.' 即自身. */
+    private static String parentRunId(String instanceId) {
+        if (instanceId == null || instanceId.isBlank()) return "_blank_";
+        int dot = instanceId.lastIndexOf('.');
+        return dot <= 0 ? instanceId : instanceId.substring(0, dot);
+    }
+
     private void withFileLock(String instanceId, Runnable body) throws IOException {
-        Path lockFile = rootDir.resolve(safeName(instanceId) + ".lock");
+        Path lockFile = lockFor(instanceId);
+        Files.createDirectories(lockFile.getParent());
         try (FileChannel channel = FileChannel.open(lockFile,
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
             FileLock lock = tryLockWithinTimeout(channel, lockFile, instanceId);
@@ -191,10 +218,12 @@ public class JsonFileStateStore implements StateStore {
     }
 
     private void saveInternal(TaskInstance instance) {
-        Path target = rootDir.resolve(safeName(instance.instanceId()) + ".json");
+        Path target = fileFor(instance.instanceId());
         Path tmp;
         try {
-            tmp = Files.createTempFile(rootDir, safeName(instance.instanceId()) + ".", ".json.tmp");
+            Files.createDirectories(target.getParent());
+            // tmp 必须与 target 同目录: ATOMIC_MOVE 不保证跨目录原子.
+            tmp = Files.createTempFile(target.getParent(), safeName(instance.instanceId()) + ".", ".json.tmp");
         } catch (IOException e) {
             throw new RuntimeException("Failed to create checkpoint temp file for " + target, e);
         }
@@ -227,12 +256,21 @@ public class JsonFileStateStore implements StateStore {
                 log.warn("Failed to clean checkpoint temp file {}: {}", tmp, cleanupError.getMessage());
             }
         }
+        // 目录化迁移收敛: 旧平铺文件在新布局落盘成功后清理 (幂等).
+        try {
+            Path legacy = rootDir.resolve(safeName(instance.instanceId()) + ".json");
+            if (!legacy.equals(target)) {
+                Files.deleteIfExists(legacy);
+            }
+        } catch (IOException cleanupError) {
+            log.warn("store.legacyCheckpointCleanupFailed file={} msg={}", rootDir, cleanupError.getMessage());
+        }
     }
 
     @Override
     public Optional<TaskInstance> load(String instanceId) {
-        Path target = rootDir.resolve(safeName(instanceId) + ".json");
-        if (!Files.exists(target)) return Optional.empty();
+        Path target = existingFile(instanceId);
+        if (target == null) return Optional.empty();
         Snapshot s = readSnapshot(target);
         requireOwner(s, instanceId, target);
         return Optional.of(toInstance(s, target));
@@ -240,15 +278,16 @@ public class JsonFileStateStore implements StateStore {
 
     @Override
     public synchronized void delete(String instanceId) {
-        Path target = rootDir.resolve(safeName(instanceId) + ".json");
         try {
-            Files.deleteIfExists(target);
+            Files.deleteIfExists(fileFor(instanceId));
+            Files.deleteIfExists(rootDir.resolve(safeName(instanceId) + ".json"));
         } catch (IOException e) {
             log.warn("delete failed instanceId={} msg={}", instanceId, e.getMessage());
             return;
         }
         // sidecar 锁文件删不掉不影响正确性(下次写会重建), 只有 Windows 上被别的 JVM 持有时才会失败.
         try {
+            Files.deleteIfExists(lockFor(instanceId));
             Files.deleteIfExists(rootDir.resolve(safeName(instanceId) + ".lock"));
         } catch (IOException e) {
             log.warn("store.lockFileDeleteFailed instanceId={} msg={}", instanceId, e.getMessage());
@@ -259,7 +298,8 @@ public class JsonFileStateStore implements StateStore {
     public List<TaskInstance> listByStatus(NodeStatus status) {
         List<TaskInstance> out = new ArrayList<>();
         if (!Files.exists(rootDir)) return out;
-        try (Stream<Path> stream = Files.list(rootDir)) {
+        // 目录化布局最多 rootDir/runs/<run>/*.json 三层; 旧平铺在第一层.
+        try (Stream<Path> stream = Files.walk(rootDir, 3)) {
             stream.filter(p -> p.getFileName().toString().endsWith(".json"))
                     .forEach(p -> {
                         try {
